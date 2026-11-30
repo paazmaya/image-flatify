@@ -38,3 +38,4 @@ memwatch.*
 
 # Rust build artifacts
 /target
+.DS_Store

@@ -27,9 +27,11 @@ jobs:
     steps:
       - uses: chainguard-actions/actions-checkout@37298d8de412b35988dd165ffae45f45b329d365 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Install system dependencies
+        id: system_dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y graphicsmagick mediainfo libimage-exiftool-perl
@@ -38,19 +40,14 @@ jobs:
           exiftool -ver
 
       - name: Set up Rust toolchain
+        id: rust
         uses: chainguard-actions/dtolnay-rust-toolchain@7b7b95556805186e9eb5b44efdafea3a47dbaa56 # v1
         with:
           toolchain: stable
           components: rustfmt, clippy
 
-      - name: Cache Cargo registry and build
-        uses: chainguard-actions/actions-cache@46c2783c2418d3de33490be27a0d86c6268bc4fd # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+      - name: Cache Cargo dependencies
+        uses: chainguard-actions/Swatinem-rust-cache@b83da835517599f3f42d100dde7195b7edfb9e30 # v2.9.3
 
       - name: Format check
         run: cargo fmt --check
@@ -61,5 +58,37 @@ jobs:
       - name: Build
         run: cargo build --release
 
-      - name: Test
-        run: cargo test
+      - name: Test documentation
+        run: cargo test --doc
+
+      - name: Install cargo-binstall
+        id: binstall
+        if: ${{ !cancelled() && steps.system_dependencies.outcome == 'success' && steps.rust.outcome == 'success' }}
+        uses: cargo-bins/cargo-binstall@851112458b5f28a29e5bc14a690c3f283d9dcc6f # v1.26.2
+        with:
+          version: "1.28.0"
+
+      - name: Install cargo-tarpaulin
+        id: install_coverage
+        if: ${{ !cancelled() && steps.binstall.outcome == 'success' }}
+        run: cargo binstall --no-confirm --locked cargo-tarpaulin@0.37.5
+
+      - name: Test and generate coverage
+        id: coverage
+        if: ${{ !cancelled() && steps.install_coverage.outcome == 'success' }}
+        run: cargo tarpaulin --no-fail-fast --out Xml
+
+      - name: Verify coverage report
+        id: coverage_report
+        if: ${{ !cancelled() && steps.coverage.outcome != 'skipped' }}
+        run: test -s cobertura.xml
+
+      - name: SonarCloud scan
+        if: ${{ !cancelled() && steps.coverage_report.outcome == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        uses: chainguard-actions/SonarSource-sonarqube-scan-action@43df256a783c68d883d9e02746cded2bd1e1258b # v8.4.1
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+      - name: Explain skipped SonarCloud scan
+        if: ${{ !cancelled() && steps.coverage_report.outcome == 'success' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: echo "::notice::SonarCloud scan skipped because fork pull requests cannot access SONAR_TOKEN."

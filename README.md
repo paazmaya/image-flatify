@@ -295,6 +295,10 @@ Run test suite:
 cargo test
 ```
 
+CI also runs `cargo tarpaulin --no-fail-fast --out Xml` on Linux and uploads the Cobertura
+report to SonarCloud using `SONAR_TOKEN`.
+The SonarCloud project must use CI-based rather than automatic analysis.
+
 ## Version history
 
 [Changes happening across different versions and upcoming changes are tracked in the `CHANGELOG.md` file.](CHANGELOG.md)
