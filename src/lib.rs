@@ -10,13 +10,13 @@ pub mod naming;
 
 pub use cleaner::{clean_directories, clean_directory};
 pub use date::{
-    get_date_string, get_date_string_exiftool, get_date_string_graphicsmagick,
-    get_date_string_mediainfo,
+    get_date_result, get_date_string, get_date_string_exiftool, get_date_string_graphicsmagick,
+    get_date_string_mediainfo, DateResult, DateSource,
 };
 pub use finder::get_images;
 pub use flatify::flatify;
 pub use media::is_media;
-pub use naming::get_target_path;
+pub use naming::{get_target_path, get_target_path_with_date_source, TargetPath};
 
 /// Options for configuring image-flatify execution.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

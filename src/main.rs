@@ -15,7 +15,7 @@ use image_flatify::{flatify, FlatifyOptions};
     after_help = concat!("Version ", env!("CARGO_PKG_VERSION"))
 )]
 struct Cli {
-    /// Verbose output, will print which file is currently being processed
+    /// Print each move and the tool/key that supplied its date
     #[arg(short = 'v', long = "verbose")]
     verbose: bool,
 

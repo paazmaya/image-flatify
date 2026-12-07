@@ -1,10 +1,17 @@
 //! Target file path generation module.
 
-use crate::date::get_date_string;
+use crate::date::{get_date_result, DateSource};
 use crate::FlatifyOptions;
 use md5::{Digest, Md5};
 use rand::RngExt;
 use std::path::{Path, PathBuf};
+
+/// A target path together with the source of the date used to build it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetPath {
+    pub path: PathBuf,
+    pub date_source: DateSource,
+}
 
 /// Extract the ISO date portion (first 10 characters) from a dash-separated date string.
 fn extract_iso_date(date_string: &str) -> String {
@@ -94,12 +101,21 @@ pub fn get_target_path<P1: AsRef<Path>, P2: AsRef<Path>>(
     filepath: P2,
     options: &FlatifyOptions,
 ) -> Option<PathBuf> {
+    get_target_path_with_date_source(dest_dir, filepath, options).map(|target| target.path)
+}
+
+/// Generate a target path and retain the source of its date.
+pub fn get_target_path_with_date_source<P1: AsRef<Path>, P2: AsRef<Path>>(
+    dest_dir: P1,
+    filepath: P2,
+    options: &FlatifyOptions,
+) -> Option<TargetPath> {
     let dest_dir = dest_dir.as_ref();
     let filepath = filepath.as_ref();
 
-    let date_string = get_date_string(filepath)?;
-    let date_iso = extract_iso_date(&date_string);
-    let date_part = date_string;
+    let date_result = get_date_result(filepath)?;
+    let date_iso = extract_iso_date(&date_result.date);
+    let date_part = &date_result.date;
 
     let ext = build_extension(filepath, options.lowercase_suffix);
 
@@ -107,7 +123,7 @@ pub fn get_target_path<P1: AsRef<Path>, P2: AsRef<Path>>(
         .file_stem()
         .map(|s| s.to_string_lossy())
         .unwrap_or_default();
-    let name_part = build_name_part(&stem, options, &date_part, &date_iso);
+    let name_part = build_name_part(&stem, options, date_part, &date_iso);
 
     if options.append_hash {
         let mut rng = rand::rng();
@@ -115,10 +131,16 @@ pub fn get_target_path<P1: AsRef<Path>, P2: AsRef<Path>>(
         let hash_input = build_hash_input(dest_dir, filepath, &name_part, rand_val);
         let hex = generate_md5_hash(&hash_input);
         let target_filename = format!("{name_part}_{hex}{ext}");
-        return Some(join_with_dest_dir(dest_dir, target_filename));
+        return Some(TargetPath {
+            path: join_with_dest_dir(dest_dir, target_filename),
+            date_source: date_result.source,
+        });
     }
 
-    Some(resolve_collision(dest_dir, &name_part, &ext))
+    Some(TargetPath {
+        path: resolve_collision(dest_dir, &name_part, &ext),
+        date_source: date_result.source,
+    })
 }
 
 #[cfg(test)]

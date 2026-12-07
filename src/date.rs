@@ -3,9 +3,56 @@
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use regex::Regex;
 use std::ffi::OsStr;
+use std::fmt;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
+use std::time::SystemTime;
+
+const EXIFTOOL_DATE_KEYS: &[(&str, &str)] = &[
+    ("CreateDate", "-createdate"),
+    ("DateTimeOriginal", "-datetimeoriginal"),
+    ("MediaCreateDate", "-mediacreatedate"),
+    ("TrackCreateDate", "-trackcreatedate"),
+    ("ModifyDate", "-modifydate"),
+];
+
+const GRAPHICSMAGICK_DATE_KEYS: &[&str] = &[
+    "EXIF:DateTime",
+    "EXIF:DateTimeOriginal",
+    "EXIF:DateTimeDigitized",
+    "date:create",
+    "date:modify",
+];
+
+/// Tool and metadata key that supplied a detected date.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DateSource {
+    pub tool: String,
+    pub key: String,
+}
+
+impl fmt::Display for DateSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "[{}: {}]", self.tool, self.key)
+    }
+}
+
+impl DateSource {
+    fn new(tool: &str, key: &str) -> Self {
+        Self {
+            tool: tool.to_string(),
+            key: key.to_string(),
+        }
+    }
+}
+
+/// A formatted date and the exact source that supplied it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DateResult {
+    pub date: String,
+    pub source: DateSource,
+}
 
 /// Trait for running external commands, allowing mocking in tests.
 pub trait CommandRunner {
@@ -28,10 +75,10 @@ fn format_date_dashed(raw: &str) -> String {
 }
 
 /// Extract date using MediaInfo CLI.
-pub fn get_date_string_mediainfo<P: AsRef<Path>>(
+fn get_date_result_mediainfo<P: AsRef<Path>>(
     filepath: P,
     runner: &dyn CommandRunner,
-) -> Option<String> {
+) -> Option<DateResult> {
     let path = filepath.as_ref();
     let output = runner
         .run("mediainfo", &[OsStr::new("-f"), path.as_os_str()])
@@ -44,7 +91,7 @@ pub fn get_date_string_mediainfo<P: AsRef<Path>>(
     let stdout = String::from_utf8_lossy(&output.stdout);
     let date_pattern = Regex::new(r"(?i)(\d{4}[-:]\d{2}[-:]\d{2})[ T](\d{2}:\d{2}:\d{2})").ok()?;
 
-    let mut candidates: Vec<(i64, String)> = Vec::new();
+    let mut candidates: Vec<(i64, String, String)> = Vec::new();
 
     for line in stdout.lines() {
         let lower = line.to_ascii_lowercase();
@@ -58,7 +105,12 @@ pub fn get_date_string_mediainfo<P: AsRef<Path>>(
                 if let Ok(naive) = NaiveDateTime::parse_from_str(&formatted, "%Y-%m-%d %H:%M:%S") {
                     let ts = Utc.from_utc_datetime(&naive).timestamp_millis();
                     if ts > 0 {
-                        candidates.push((ts, formatted));
+                        let key = line
+                            .split_once(':')
+                            .map(|(key, _)| key.trim())
+                            .unwrap_or("date")
+                            .to_string();
+                        candidates.push((ts, formatted, key));
                     }
                 }
             }
@@ -69,77 +121,107 @@ pub fn get_date_string_mediainfo<P: AsRef<Path>>(
         return None;
     }
 
-    candidates.sort_by_key(|(ts, _)| *ts);
-    Some(candidates[0].1.clone())
+    candidates.sort_by_key(|(ts, _, _)| *ts);
+    let (_, date, key) = &candidates[0];
+    Some(DateResult {
+        date: date.clone(),
+        source: DateSource::new("mediainfo", key),
+    })
 }
 
 /// Extract date using ExifTool CLI.
-pub fn get_date_string_exiftool<P: AsRef<Path>>(
+fn get_date_result_exiftool<P: AsRef<Path>>(
     filepath: P,
     runner: &dyn CommandRunner,
-) -> Option<String> {
+) -> Option<DateResult> {
     let path = filepath.as_ref();
-    let output = runner
-        .run(
-            "exiftool",
-            &[
-                OsStr::new("-s3"),
-                OsStr::new("-createdate"),
-                path.as_os_str(),
-            ],
-        )
-        .ok()?;
-
-    if !output.status.success() {
-        return None;
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let trimmed = stdout.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    // Strip timezone offset like +02:00 or -05:00
     let tz_re = Regex::new(r"[+-]\d{2}:\d{2}$").ok()?;
-    let cleaned = tz_re.replace(trimmed, "").trim().to_string();
 
-    if cleaned.is_empty() {
-        None
-    } else {
-        Some(cleaned)
+    for (key, argument) in EXIFTOOL_DATE_KEYS {
+        let output = match runner.run(
+            "exiftool",
+            &[OsStr::new("-s3"), OsStr::new(argument), path.as_os_str()],
+        ) {
+            Ok(output) => output,
+            Err(_) => return None,
+        };
+
+        if !output.status.success() {
+            continue;
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let cleaned = tz_re.replace(stdout.trim(), "").trim().to_string();
+        if !cleaned.is_empty() && cleaned.starts_with(|character: char| character.is_ascii_digit())
+        {
+            return Some(DateResult {
+                date: cleaned,
+                source: DateSource::new("exiftool", key),
+            });
+        }
     }
+
+    None
 }
 
 /// Extract date using GraphicsMagick CLI.
-pub fn get_date_string_graphicsmagick<P: AsRef<Path>>(
+fn get_date_result_graphicsmagick<P: AsRef<Path>>(
     filepath: P,
     runner: &dyn CommandRunner,
-) -> Option<String> {
+) -> Option<DateResult> {
     let path = filepath.as_ref();
-    let output = runner
-        .run(
+
+    for key in GRAPHICSMAGICK_DATE_KEYS {
+        let format = format!("%[{key}]");
+        let output = match runner.run(
             "gm",
             &[
                 OsStr::new("identify"),
                 OsStr::new("-format"),
-                OsStr::new("%[EXIF:DateTime]"),
+                OsStr::new(&format),
                 path.as_os_str(),
             ],
-        )
-        .ok()?;
+        ) {
+            Ok(output) => output,
+            Err(_) => return None,
+        };
 
-    if !output.status.success() {
-        return None;
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let trimmed = stdout.trim();
+            if !trimmed.is_empty()
+                && trimmed.starts_with(|character: char| character.is_ascii_digit())
+            {
+                return Some(DateResult {
+                    date: trimmed.to_string(),
+                    source: DateSource::new("graphicsmagick", key),
+                });
+            }
+        }
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let trimmed = stdout.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
+    None
+}
+
+pub fn get_date_string_mediainfo<P: AsRef<Path>>(
+    filepath: P,
+    runner: &dyn CommandRunner,
+) -> Option<String> {
+    get_date_result_mediainfo(filepath, runner).map(|result| result.date)
+}
+
+pub fn get_date_string_exiftool<P: AsRef<Path>>(
+    filepath: P,
+    runner: &dyn CommandRunner,
+) -> Option<String> {
+    get_date_result_exiftool(filepath, runner).map(|result| result.date)
+}
+
+pub fn get_date_string_graphicsmagick<P: AsRef<Path>>(
+    filepath: P,
+    runner: &dyn CommandRunner,
+) -> Option<String> {
+    get_date_result_graphicsmagick(filepath, runner).map(|result| result.date)
 }
 
 /// Get the best guess for the date when the picture/media was taken.
@@ -149,13 +231,25 @@ pub fn get_date_string_graphicsmagick<P: AsRef<Path>>(
 /// 3. GraphicsMagick
 /// 4. File creation / modification time fallback
 pub fn get_date_string<P: AsRef<Path>>(filepath: P) -> Option<String> {
-    get_date_string_with_runner(filepath, &RealCommandRunner)
+    get_date_result(filepath).map(|result| result.date)
+}
+
+/// Get the best date and exact tool/key provenance for a media file.
+pub fn get_date_result<P: AsRef<Path>>(filepath: P) -> Option<DateResult> {
+    get_date_result_with_runner(filepath, &RealCommandRunner)
 }
 
 pub fn get_date_string_with_runner<P: AsRef<Path>>(
     filepath: P,
     runner: &dyn CommandRunner,
 ) -> Option<String> {
+    get_date_result_with_runner(filepath, runner).map(|result| result.date)
+}
+
+pub fn get_date_result_with_runner<P: AsRef<Path>>(
+    filepath: P,
+    runner: &dyn CommandRunner,
+) -> Option<DateResult> {
     let path = filepath.as_ref();
 
     if !path.exists() {
@@ -163,47 +257,51 @@ pub fn get_date_string_with_runner<P: AsRef<Path>>(
         return None;
     }
 
-    let starts_with_number = Regex::new(r"^\d+").expect("valid regex");
-
     // 1. MediaInfo
-    if let Some(date) = get_date_string_mediainfo(path, runner) {
-        if starts_with_number.is_match(&date) {
-            return Some(format_date_dashed(&date));
-        }
+    if let Some(mut result) = get_date_result_mediainfo(path, runner) {
+        result.date = format_date_dashed(&result.date);
+        return Some(result);
     }
 
     // 2. ExifTool
-    if let Some(date) = get_date_string_exiftool(path, runner) {
-        if starts_with_number.is_match(&date) {
-            return Some(format_date_dashed(&date));
-        }
+    if let Some(mut result) = get_date_result_exiftool(path, runner) {
+        result.date = format_date_dashed(&result.date);
+        return Some(result);
     }
 
     // 3. GraphicsMagick
-    if let Some(date) = get_date_string_graphicsmagick(path, runner) {
-        if starts_with_number.is_match(&date) {
-            return Some(format_date_dashed(&date));
-        }
+    if let Some(mut result) = get_date_result_graphicsmagick(path, runner) {
+        result.date = format_date_dashed(&result.date);
+        return Some(result);
     }
 
     // 4. File metadata fallback (creation / modification time)
     let metadata = fs::metadata(path).ok()?;
     let created = metadata.created();
     let modified = metadata.modified();
-    let system_time = resolve_file_time(created, modified, std::time::SystemTime::now());
+    let (system_time, key) = resolve_file_time_with_source(created, modified, SystemTime::now());
 
     let dt: DateTime<Local> = system_time.into();
-    Some(dt.format("%Y-%m-%d-%H-%M-%S").to_string())
+    Some(DateResult {
+        date: dt.format("%Y-%m-%d-%H-%M-%S").to_string(),
+        source: DateSource::new("filesystem", key),
+    })
 }
 
-/// Resolve the best available file time, preferring creation time, then modification,
-/// then falling back to the current time.
-fn resolve_file_time(
+/// Resolve the best available file time and its source, preferring creation time,
+/// then modification, then falling back to the current time.
+fn resolve_file_time_with_source(
     created: std::io::Result<std::time::SystemTime>,
     modified: std::io::Result<std::time::SystemTime>,
     now: std::time::SystemTime,
-) -> std::time::SystemTime {
-    created.or(modified).unwrap_or(now)
+) -> (std::time::SystemTime, &'static str) {
+    match created {
+        Ok(created) => (created, "created"),
+        Err(_) => match modified {
+            Ok(modified) => (modified, "modified"),
+            Err(_) => (now, "current time"),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -516,6 +614,87 @@ mod tests {
     }
 
     #[test]
+    fn test_get_date_result_reports_mediainfo_key() {
+        let temp_dir = std::env::temp_dir();
+        let test_file = temp_dir.join("test_mediainfo_source.jpg");
+        fs::write(&test_file, "test").unwrap();
+        let path_str = test_file.to_string_lossy().to_string();
+        let runner = MockRunner::new(vec![mock_resp(
+            "mediainfo",
+            &["-f", &path_str],
+            true,
+            "Encoded date: 2023:01:01 12:00:00",
+        )]);
+
+        let result = get_date_result_with_runner(&test_file, &runner).unwrap();
+
+        assert_eq!(result.date, "2023-01-01-12-00-00");
+        assert_eq!(result.source, DateSource::new("mediainfo", "Encoded date"));
+        assert_eq!(result.source.to_string(), "[mediainfo: Encoded date]");
+        fs::remove_file(&test_file).unwrap();
+    }
+
+    #[test]
+    fn test_get_date_result_uses_exiftool_non_created_key() {
+        let temp_dir = std::env::temp_dir();
+        let test_file = temp_dir.join("test_exiftool_non_created.jpg");
+        fs::write(&test_file, "test").unwrap();
+        let path_str = test_file.to_string_lossy().to_string();
+        let runner = MockRunner::new(vec![
+            mock_missing("mediainfo", &["-f", &path_str]),
+            mock_resp("exiftool", &["-s3", "-createdate", &path_str], true, ""),
+            mock_resp(
+                "exiftool",
+                &["-s3", "-datetimeoriginal", &path_str],
+                true,
+                "2023:02:03 04:05:06",
+            ),
+        ]);
+
+        let result = get_date_result_with_runner(&test_file, &runner).unwrap();
+
+        assert_eq!(result.date, "2023-02-03-04-05-06");
+        assert_eq!(
+            result.source,
+            DateSource::new("exiftool", "DateTimeOriginal")
+        );
+        fs::remove_file(&test_file).unwrap();
+    }
+
+    #[test]
+    fn test_get_date_result_uses_graphicsmagick_non_created_key() {
+        let temp_dir = std::env::temp_dir();
+        let test_file = temp_dir.join("test_gm_non_created.jpg");
+        fs::write(&test_file, "test").unwrap();
+        let path_str = test_file.to_string_lossy().to_string();
+        let runner = MockRunner::new(vec![
+            mock_missing("mediainfo", &["-f", &path_str]),
+            mock_missing("exiftool", &["-s3", "-createdate", &path_str]),
+            mock_resp(
+                "gm",
+                &["identify", "-format", "%[EXIF:DateTime]", &path_str],
+                true,
+                "",
+            ),
+            mock_resp(
+                "gm",
+                &["identify", "-format", "%[EXIF:DateTimeOriginal]", &path_str],
+                true,
+                "2023:04:05 06:07:08",
+            ),
+        ]);
+
+        let result = get_date_result_with_runner(&test_file, &runner).unwrap();
+
+        assert_eq!(result.date, "2023-04-05-06-07-08");
+        assert_eq!(
+            result.source,
+            DateSource::new("graphicsmagick", "EXIF:DateTimeOriginal")
+        );
+        fs::remove_file(&test_file).unwrap();
+    }
+
+    #[test]
     fn test_get_date_string_exiftool_fallback() {
         let temp_dir = std::env::temp_dir();
         let test_file = temp_dir.join("test_exiftool_fallback.jpg");
@@ -558,6 +737,25 @@ mod tests {
             ),
             mock_resp("exiftool", &["-s3", "-createdate", &path_str], true, ""),
             mock_resp(
+                "exiftool",
+                &["-s3", "-datetimeoriginal", &path_str],
+                true,
+                "",
+            ),
+            mock_resp(
+                "exiftool",
+                &["-s3", "-mediacreatedate", &path_str],
+                true,
+                "",
+            ),
+            mock_resp(
+                "exiftool",
+                &["-s3", "-trackcreatedate", &path_str],
+                true,
+                "",
+            ),
+            mock_resp("exiftool", &["-s3", "-modifydate", &path_str], true, ""),
+            mock_resp(
                 "gm",
                 &["identify", "-format", "%[EXIF:DateTime]", &path_str],
                 true,
@@ -585,6 +783,25 @@ mod tests {
                 "General\nComplete name: test.jpg",
             ),
             mock_resp("exiftool", &["-s3", "-createdate", &path_str], true, ""),
+            mock_resp(
+                "exiftool",
+                &["-s3", "-datetimeoriginal", &path_str],
+                true,
+                "",
+            ),
+            mock_resp(
+                "exiftool",
+                &["-s3", "-mediacreatedate", &path_str],
+                true,
+                "",
+            ),
+            mock_resp(
+                "exiftool",
+                &["-s3", "-trackcreatedate", &path_str],
+                true,
+                "",
+            ),
+            mock_resp("exiftool", &["-s3", "-modifydate", &path_str], true, ""),
             mock_resp(
                 "gm",
                 &["identify", "-format", "%[EXIF:DateTime]", &path_str],
@@ -650,6 +867,25 @@ mod tests {
                 "unknown date",
             ),
             mock_resp(
+                "exiftool",
+                &["-s3", "-datetimeoriginal", &path_str],
+                true,
+                "",
+            ),
+            mock_resp(
+                "exiftool",
+                &["-s3", "-mediacreatedate", &path_str],
+                true,
+                "",
+            ),
+            mock_resp(
+                "exiftool",
+                &["-s3", "-trackcreatedate", &path_str],
+                true,
+                "",
+            ),
+            mock_resp("exiftool", &["-s3", "-modifydate", &path_str], true, ""),
+            mock_resp(
                 "gm",
                 &["identify", "-format", "%[EXIF:DateTime]", &path_str],
                 true,
@@ -677,6 +913,25 @@ mod tests {
                 "General\nComplete name: test.jpg",
             ),
             mock_resp("exiftool", &["-s3", "-createdate", &path_str], true, ""),
+            mock_resp(
+                "exiftool",
+                &["-s3", "-datetimeoriginal", &path_str],
+                true,
+                "",
+            ),
+            mock_resp(
+                "exiftool",
+                &["-s3", "-mediacreatedate", &path_str],
+                true,
+                "",
+            ),
+            mock_resp(
+                "exiftool",
+                &["-s3", "-trackcreatedate", &path_str],
+                true,
+                "",
+            ),
+            mock_resp("exiftool", &["-s3", "-modifydate", &path_str], true, ""),
             mock_resp(
                 "gm",
                 &["identify", "-format", "%[EXIF:DateTime]", &path_str],
@@ -954,14 +1209,15 @@ mod tests {
     fn test_resolve_file_time_prefers_created() {
         let created = std::time::UNIX_EPOCH + std::time::Duration::from_secs(100);
         let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(200);
-        let got = resolve_file_time(Ok(created), Ok(modified), std::time::UNIX_EPOCH);
+        let (got, _) =
+            resolve_file_time_with_source(Ok(created), Ok(modified), std::time::UNIX_EPOCH);
         assert_eq!(got, created);
     }
 
     #[test]
     fn test_resolve_file_time_falls_back_to_modified() {
         let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(200);
-        let got = resolve_file_time(
+        let (got, _) = resolve_file_time_with_source(
             Err(io::Error::other("no created")),
             Ok(modified),
             std::time::UNIX_EPOCH,
@@ -972,11 +1228,31 @@ mod tests {
     #[test]
     fn test_resolve_file_time_falls_back_to_now() {
         let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(300);
-        let got = resolve_file_time(
+        let (got, _) = resolve_file_time_with_source(
             Err(io::Error::other("no created")),
             Err(io::Error::other("no modified")),
             now,
         );
         assert_eq!(got, now);
+    }
+
+    #[test]
+    fn test_resolve_file_time_reports_exact_source() {
+        let created = std::time::UNIX_EPOCH + std::time::Duration::from_secs(100);
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(200);
+        let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(300);
+
+        let (_, source_created) = resolve_file_time_with_source(Ok(created), Ok(modified), now);
+        let (_, source_modified) =
+            resolve_file_time_with_source(Err(io::Error::other("no created")), Ok(modified), now);
+        let (_, source_current) = resolve_file_time_with_source(
+            Err(io::Error::other("no created")),
+            Err(io::Error::other("no modified")),
+            now,
+        );
+
+        assert_eq!(source_created, "created");
+        assert_eq!(source_modified, "modified");
+        assert_eq!(source_current, "current time");
     }
 }

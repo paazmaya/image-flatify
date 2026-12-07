@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::cleaner::clean_directories;
 use crate::finder::get_images;
-use crate::naming::get_target_path;
+use crate::naming::get_target_path_with_date_source;
 use crate::FlatifyOptions;
 
 /// Process directory: search media recursively, determine new paths, move files, and clean empty directories.
@@ -69,15 +69,21 @@ fn collect_touched_directories(source_dir: &Path, root: &Path) -> Vec<PathBuf> {
 ///
 /// Returns whether a move was attempted (i.e. a target path could be computed).
 fn process_file(filepath: &Path, dest_dir: &Path, root: &Path, options: &FlatifyOptions) -> bool {
-    let target_path = match get_target_path(dest_dir, filepath, options) {
-        Some(path) => path,
+    let target = match get_target_path_with_date_source(dest_dir, filepath, options) {
+        Some(target) => target,
         None => return false,
     };
+    let target_path = target.path;
 
     if options.verbose {
         let in_path = filepath.strip_prefix(root).unwrap_or(filepath);
         let out_path = target_path.strip_prefix(root).unwrap_or(&target_path);
-        println!("Moving {} --> {}", in_path.display(), out_path.display());
+        println!(
+            "Moving {} --> {} {}",
+            in_path.display(),
+            out_path.display(),
+            target.date_source
+        );
     }
 
     if !options.dry_run {

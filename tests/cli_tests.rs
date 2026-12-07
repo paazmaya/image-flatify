@@ -58,6 +58,9 @@ fn test_cli_dry_run_verbose() {
         .assert()
         .success()
         .stdout(predicate::str::contains("Found total of 1 image files"))
+        .stdout(
+            predicate::str::is_match(r"(?m)^Moving IMG_0640\.JPG --> \S+ \[[a-z]+: .+\]$").unwrap(),
+        )
         .stdout(predicate::str::contains(
             "Would have moved total of 1 image files",
         ));

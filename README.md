@@ -28,9 +28,9 @@ flowchart TD
     CheckDeps -->|exiftool| CheckDeps
     CheckDeps -->|graphicsmagick| LoopDirs
 
-    LoopDirs[For each input directory] --> Flatify[Call flatify() src/flatify.rs]
+    LoopDirs[For each input directory] --> Flatify[Call flatify src/flatify.rs]
 
-    Flatify --> GetImages[get_images() src/finder.rs]
+    Flatify --> GetImages[get_images src/finder.rs]
 
     GetImages --> ReadDir[Read directory recursively via WalkDir]
     ReadDir --> FilterMedia{Filter by media extensions src/media.rs}
@@ -41,9 +41,9 @@ flowchart TD
     Collect --> FlatifyLoop[For each file found]
 
     FlatifyLoop --> TrackDir[Track source directory]
-    TrackDir --> GetTarget[get_target_path() src/naming.rs]
+    TrackDir --> GetTarget[get_target_path src/naming.rs]
 
-    GetTarget --> GetDate[get_date_string() src/date.rs]
+    GetTarget --> GetDate[get_date_string src/date.rs]
 
     GetDate --> TryMediaInfo{Try mediainfo}
     TryMediaInfo -->|Success| FormatDate[Format date string]
@@ -65,7 +65,7 @@ flowchart TD
     FinalPath --> MoveFile{Rename/move file unless dry-run}
     MoveFile --> NextFile{More files?}
     NextFile -->|Yes| FlatifyLoop
-    NextFile -->|No| CleanDirs[clean_directories() src/cleaner.rs]
+    NextFile -->|No| CleanDirs[clean_directories src/cleaner.rs]
 
     CleanDirs --> SortDirs[Sort by path length deepest first]
     CleanDirs --> CleanLoop[For each tracked dir]
@@ -94,7 +94,16 @@ The date of each media file is determined by trying these tools in order:
 1. **MediaInfo** — fastest, works with many media formats
 2. **ExifTool** — broad EXIF support across image and video types
 3. **GraphicsMagick** — fallback for image files
-4. **File modification time** — last resort when none of the above produce a result
+4. **Filesystem metadata** — creation time, then modification time
+
+Within each external tool, several ordered metadata keys are checked, including
+both created and non-created dates. The first valid value is used, while the
+original tool priority above is preserved. Verbose output identifies the exact
+winning tool and key, for example:
+
+```text
+Moving photos/album/DCIM_01.JPG --> 2026-09-24-13-45-06.JPG [exiftool: CreateDate]
+```
 
 The versions supported (tested via automation) are
 [GraphicsMagick `1.3.42`](https://www.graphicsmagick.org/NEWS.html),
@@ -152,7 +161,7 @@ Arguments:
   <DIRECTORY>...  Directory or directories to process
 
 Options:
-  -v, --verbose                      Verbose output, will print which file is currently being processed
+  -v, --verbose                      Print each move and the tool/key that supplied its date
   -n, --dry-run                      Try it out without actually touching anything
   -K, --keep-in-directories          Keep the renamed image files in their original directory
   -p, --prefix <PREFIX>              Prefix for the resulting filename, default empty [default: ""]
@@ -181,7 +190,7 @@ original extension case (`.JPG`). The `<hash>` placeholder stands for the
 | ------------------------------------- | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
 | `<DIRECTORY>`                         | `image-flatify photos`                               | `photos/2026-09-24-13-45-06.JPG`                                                                                                      |
 | Multiple directories                  | `image-flatify photos holiday-photos`                | Processes both directories independently; for example, `photos/2026-09-24-13-45-06.JPG` and `holiday-photos/2026-09-24-13-45-06.JPG`. |
-| `-v`, `--verbose`                     | `image-flatify --verbose photos`                     | Same filename; prints each source-to-target move.                                                                                     |
+| `-v`, `--verbose`                     | `image-flatify --verbose photos`                     | Same filename; prints each source-to-target move and the winning date tool/key.                                                       |
 | `-n`, `--dry-run`                     | `image-flatify --dry-run photos`                     | Same proposed filename; does not move files or delete directories.                                                                    |
 | `-K`, `--keep-in-directories`         | `image-flatify -K photos`                            | `photos/album/2026-09-24-13-45-06.JPG`; keeps the renamed file in its source directory.                                               |
 | `-p`, `--prefix <PREFIX>`             | `image-flatify --prefix trip- photos`                | `photos/trip-2026-09-24-13-45-06.JPG`                                                                                                 |
@@ -260,7 +269,7 @@ do not change the resulting file name, so they can be added to any row above:
 
 | Option                          | Effect                                                                            | Changes the file name? |
 | ------------------------------- | --------------------------------------------------------------------------------- | ---------------------- |
-| `--verbose`                     | Prints each source-to-target move.                                                | No                     |
+| `--verbose`                     | Prints each source-to-target move with its winning `[tool: key]` date source.     | No                     |
 | `--dry-run`                     | Prints proposed moves without touching files or directories.                      | No                     |
 | `--keep-in-directories`         | Writes the renamed file into its source directory instead of the input directory. | No (directory only)    |
 | `--no-delete-empty-directories` | Leaves source directories in place even if they become empty.                     | No                     |
@@ -273,6 +282,8 @@ image-flatify --verbose --dry-run --prefix trip- --lowercase-suffix photos
 ```
 
 The proposed output path is `photos/trip-2026-09-24-13-45-06.jpg`.
+The verbose line also ends with the selected source, such as
+`[exiftool: DateTimeOriginal]`.
 
 ## Contributing
 
