@@ -1,12 +1,11 @@
 [package]
 name = "image-flatify"
-version = "6.2.0"
+version = "6.3.0"
 edition = "2021"
 rust-version = "1.92"
 authors = ["Juga Paazmaya <paazmaya@yahoo.com>"]
 description = "Take a directory, search images recursively and rename as single flat directory with date based filenames"
 license = "MIT"
-homepage = "https://github.com/paazmaya/image-flatify"
 repository = "https://github.com/paazmaya/image-flatify"
 keywords = ["image", "photo", "exif", "rename", "organize"]
 categories = ["command-line-utilities", "multimedia::images", "filesystem"]
@@ -19,7 +18,7 @@ regex = "1.13.1"
 chrono = "0.4.45"
 md-5 = "0.11.0"
 rand = "0.10.3"
-which = "8.0.6"
+which = "8.0.7"
 
 [dev-dependencies]
 tempfile = "3.27.0"

@@ -3,7 +3,7 @@
 This changelog covers the version history and possible upcoming changes.
 It follows the guidance from https://keepachangelog.com/en/1.0.0/.
 
-## Unreleased
+## `v6.3.0` (2026-12-08)
 
 - Show the exact `[tool: key]` source of the selected date after the target filename in verbose output
 - Extend date detection to try multiple metadata keys, including non-created dates, before using filesystem timestamps
