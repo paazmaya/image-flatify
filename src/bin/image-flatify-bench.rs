@@ -35,6 +35,10 @@ struct Cli {
     /// Exit unsuccessfully when a selected probe is unavailable or errors
     #[arg(long)]
     fail_on_probe_error: bool,
+
+    /// Print the exact command (program and arguments) before each probe invocation
+    #[arg(short = 'v', long)]
+    verbose: bool,
 }
 
 fn print_summary(summary: &BenchmarkSummary) {
@@ -71,6 +75,7 @@ fn main() -> ExitCode {
         rounds: cli.rounds,
         probes: cli.probes,
         fail_on_probe_error: cli.fail_on_probe_error,
+        verbose: cli.verbose,
     };
     match run_benchmark(&options) {
         Ok(summary) => {

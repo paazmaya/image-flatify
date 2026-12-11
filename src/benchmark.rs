@@ -25,18 +25,16 @@ pub enum BenchmarkProbe {
     Filesystem,
     ImageFlatify,
     Ffprobe,
-    Ffmpeg,
 }
 
 impl BenchmarkProbe {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 6] = [
         Self::Mediainfo,
         Self::Exiftool,
         Self::Graphicsmagick,
         Self::Filesystem,
         Self::ImageFlatify,
         Self::Ffprobe,
-        Self::Ffmpeg,
     ];
 
     #[must_use]
@@ -48,7 +46,6 @@ impl BenchmarkProbe {
             Self::Filesystem => "filesystem",
             Self::ImageFlatify => "image-flatify",
             Self::Ffprobe => "ffprobe",
-            Self::Ffmpeg => "ffmpeg",
         }
     }
 
@@ -58,7 +55,6 @@ impl BenchmarkProbe {
             Self::Exiftool => Some("exiftool"),
             Self::Graphicsmagick => Some("gm"),
             Self::Ffprobe => Some("ffprobe"),
-            Self::Ffmpeg => Some("ffmpeg"),
             Self::Filesystem | Self::ImageFlatify => None,
         }
     }
@@ -69,7 +65,6 @@ impl BenchmarkProbe {
             Self::Exiftool => &["-ver"],
             Self::Graphicsmagick => &["version"],
             Self::Ffprobe => &["-version"],
-            Self::Ffmpeg => &["-version"],
             Self::Filesystem | Self::ImageFlatify => &[],
         }
     }
@@ -89,6 +84,7 @@ pub struct BenchmarkOptions {
     pub rounds: usize,
     pub probes: Vec<BenchmarkProbe>,
     pub fail_on_probe_error: bool,
+    pub verbose: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,12 +211,16 @@ enum CommandObservation {
 
 struct ObservedRunner {
     observation: RefCell<Option<CommandObservation>>,
+    probe_name: &'static str,
+    verbose: bool,
 }
 
 impl ObservedRunner {
-    fn new() -> Self {
+    fn new(probe_name: &'static str, verbose: bool) -> Self {
         Self {
             observation: RefCell::new(None),
+            probe_name,
+            verbose,
         }
     }
 
@@ -235,6 +235,18 @@ impl ObservedRunner {
 
 impl CommandRunner for ObservedRunner {
     fn run(&self, program: &str, args: &[&OsStr]) -> std::io::Result<Output> {
+        if self.verbose {
+            let args_str: Vec<String> = args
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            eprintln!(
+                "[{}] {} {}",
+                self.probe_name,
+                program,
+                args_str.join(" ")
+            );
+        }
         let output = RealCommandRunner.run(program, args);
         let observation = match &output {
             Ok(output) if output.status.success() => CommandObservation::Success,
@@ -336,7 +348,7 @@ fn run_benchmark_with(
         for warmup in 0..options.warmups {
             for probe in rotated_probes(&probes, warmup + file_index) {
                 if availability[&probe].available {
-                    let _ = run_probe(probe, file);
+                    let _ = run_probe(probe, file, options.verbose);
                 }
             }
         }
@@ -349,7 +361,7 @@ fn run_benchmark_with(
                 let availability = &availability[&probe];
                 let (outcome, elapsed_ns) = if availability.available {
                     let started = Instant::now();
-                    (run_probe(probe, file), started.elapsed().as_nanos())
+                    (run_probe(probe, file, options.verbose), started.elapsed().as_nanos())
                 } else {
                     (ProbeOutcome::unavailable(&availability.error), 0)
                 };
@@ -509,16 +521,25 @@ fn format_version_output(output: Output) -> String {
     bounded_message(text.lines().next().unwrap_or_default())
 }
 
-fn run_probe(probe: BenchmarkProbe, file: &Path) -> ProbeOutcome {
-    let runner = ObservedRunner::new();
+fn run_probe(probe: BenchmarkProbe, file: &Path, verbose: bool) -> ProbeOutcome {
+    let runner = ObservedRunner::new(probe.as_str(), verbose);
     let result = match probe {
         BenchmarkProbe::Mediainfo => get_date_result_mediainfo(file, &runner),
         BenchmarkProbe::Exiftool => get_date_result_exiftool(file, &runner),
         BenchmarkProbe::Graphicsmagick => get_date_result_graphicsmagick(file, &runner),
-        BenchmarkProbe::Filesystem => get_date_result_filesystem(file),
-        BenchmarkProbe::ImageFlatify => get_date_result_with_runner(file, &runner),
+        BenchmarkProbe::Filesystem => {
+            if verbose {
+                eprintln!("[filesystem] (filesystem metadata — no external command)");
+            }
+            get_date_result_filesystem(file)
+        }
+        BenchmarkProbe::ImageFlatify => {
+            if verbose {
+                eprintln!("[image-flatify] (image-flatify pipeline — no external command)");
+            }
+            get_date_result_with_runner(file, &runner)
+        }
         BenchmarkProbe::Ffprobe => return run_ffprobe(file, &runner),
-        BenchmarkProbe::Ffmpeg => return run_ffmpeg(file, &runner),
     };
 
     result
@@ -527,6 +548,7 @@ fn run_probe(probe: BenchmarkProbe, file: &Path) -> ProbeOutcome {
 }
 
 fn run_ffprobe(file: &Path, runner: &dyn CommandRunner) -> ProbeOutcome {
+    // args are built as OsString so the file path is never converted to a String
     let args = ffprobe_args(file);
     let arg_refs: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
     let output = match runner.run("ffprobe", &arg_refs) {
@@ -537,22 +559,6 @@ fn run_ffprobe(file: &Path, runner: &dyn CommandRunner) -> ProbeOutcome {
         return command_exit_error("ffprobe", &output);
     }
     parse_ffprobe_date(&output.stdout)
-        .map(ProbeOutcome::success)
-        .unwrap_or_else(ProbeOutcome::no_date)
-}
-
-fn run_ffmpeg(file: &Path, runner: &dyn CommandRunner) -> ProbeOutcome {
-    let args = ffmpeg_args(file);
-    let arg_refs: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
-    let output = match runner.run("ffmpeg", &arg_refs) {
-        Ok(output) => output,
-        Err(error) => return ProbeOutcome::error(format!("failed to launch ffmpeg: {error}")),
-    };
-    if !output.status.success() {
-        return command_exit_error("ffmpeg", &output);
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_ffmpeg_date(&stdout)
         .map(ProbeOutcome::success)
         .unwrap_or_else(ProbeOutcome::no_date)
 }
@@ -574,21 +580,6 @@ fn ffprobe_args(file: &Path) -> Vec<OsString> {
         OsString::from("-of"),
         OsString::from("json"),
         file.as_os_str().to_owned(),
-    ]
-}
-
-fn ffmpeg_args(file: &Path) -> Vec<OsString> {
-    vec![
-        OsString::from("-hide_banner"),
-        OsString::from("-v"),
-        OsString::from("error"),
-        OsString::from("-i"),
-        file.as_os_str().to_owned(),
-        OsString::from("-map_metadata"),
-        OsString::from("0"),
-        OsString::from("-f"),
-        OsString::from("ffmetadata"),
-        OsString::from("-"),
     ]
 }
 
@@ -621,31 +612,6 @@ fn find_date_values(value: &Value, path: &str, candidates: &mut Vec<(String, Str
         }
         _ => {}
     }
-}
-
-fn parse_ffmpeg_date(stdout: &str) -> Option<DateResult> {
-    let mut section = "format";
-    for line in stdout.lines() {
-        let line = line.trim();
-        if line.starts_with('[') && line.ends_with(']') {
-            section = line.trim_start_matches('[').trim_end_matches(']');
-            continue;
-        }
-        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        if is_date_key(key) {
-            let raw = value.trim().replace("\\=", "=");
-            if let Some(result) = date_result_from_raw("ffmpeg", &format!("{section}.{key}"), &raw)
-            {
-                return Some(result);
-            }
-        }
-    }
-    None
 }
 
 fn date_result_from_raw(tool: &str, key: &str, raw: &str) -> Option<DateResult> {
@@ -1164,25 +1130,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_ffmpeg_metadata_dates() {
-        let stdout = ";FFMETADATA1\nmajor_brand=isom\ncreation_time=2024-05-06T07:08:09Z\n";
-        let result = parse_ffmpeg_date(stdout).unwrap();
-        assert_eq!(result.date, "2024-05-06T07:08:09");
-        assert_eq!(result.source.key, "format.creation_time");
-    }
-
-    #[test]
-    fn parses_ffmpeg_sections_and_skips_non_dates() {
-        assert!(parse_ffmpeg_date("; header\n# comment\n\nmalformed\n").is_none());
-        assert!(parse_ffmpeg_date("date=invalid").is_none());
-        let result = parse_ffmpeg_date(
-            "; header\n[STREAM]\ncomment=text\ncom.apple.quicktime.creationdate=2024-06-07 08:09:10+02:00\n",
-        )
-        .unwrap();
-        assert_eq!(result.source.key, "STREAM.com.apple.quicktime.creationdate");
-    }
-
-    #[test]
     fn ffprobe_reports_success_no_date_and_command_errors() {
         let date = br#"{"format":{"tags":{"creation_time":"2024:01:02 03:04:05"}}}"#;
         assert_eq!(
@@ -1201,42 +1148,6 @@ mod tests {
             run_ffprobe(Path::new("x.mov"), &MockRunner::missing()).status,
             ProbeStatus::Error
         );
-    }
-
-    #[test]
-    fn ffmpeg_reports_success_no_date_and_command_errors() {
-        assert_eq!(
-            run_ffmpeg(
-                Path::new("x.mov"),
-                &MockRunner::ok(b"creation_time=2024-01-02 03:04:05\n", &[])
-            )
-            .status,
-            ProbeStatus::Success
-        );
-        assert_eq!(
-            run_ffmpeg(Path::new("x.mov"), &MockRunner::ok(b";FFMETADATA1\n", &[])).status,
-            ProbeStatus::NoDate
-        );
-        assert_eq!(
-            run_ffmpeg(Path::new("x.mov"), &MockRunner::failed(b"bad input")).status,
-            ProbeStatus::Error
-        );
-        assert_eq!(
-            run_ffmpeg(Path::new("x.mov"), &MockRunner::missing()).status,
-            ProbeStatus::Error
-        );
-    }
-
-    #[test]
-    fn ffmpeg_arguments_only_request_metadata() {
-        let file = Path::new("image.jpg");
-        let args: Vec<String> = ffmpeg_args(file)
-            .iter()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-        assert!(args.windows(2).any(|pair| pair == ["-f", "ffmetadata"]));
-        assert!(!args.iter().any(|arg| arg == "-c:v" || arg == "copy"));
-        assert_eq!(args.last().unwrap(), "-");
     }
 
     #[test]
@@ -1259,7 +1170,6 @@ mod tests {
             (BenchmarkProbe::Filesystem, "filesystem"),
             (BenchmarkProbe::ImageFlatify, "image-flatify"),
             (BenchmarkProbe::Ffprobe, "ffprobe"),
-            (BenchmarkProbe::Ffmpeg, "ffmpeg"),
         ];
         for (probe, name) in expected {
             assert_eq!(probe.as_str(), name);
@@ -1293,18 +1203,18 @@ mod tests {
 
     #[test]
     fn observed_runner_classifies_command_outcomes() {
-        let success = ObservedRunner::new();
+        let success = ObservedRunner::new("test", false);
         success.run("rustc", &[OsStr::new("--version")]).unwrap();
         assert_eq!(success.outcome_for_no_result().status, ProbeStatus::NoDate);
         assert_eq!(success.outcome_for_no_result().status, ProbeStatus::NoDate);
 
-        let failure = ObservedRunner::new();
+        let failure = ObservedRunner::new("test", false);
         failure
             .run("rustc", &[OsStr::new("--definitely-invalid-option")])
             .unwrap();
         assert_eq!(failure.outcome_for_no_result().status, ProbeStatus::Error);
 
-        let missing = ObservedRunner::new();
+        let missing = ObservedRunner::new("test", false);
         assert!(missing.run("definitely-not-a-real-command", &[]).is_err());
         assert_eq!(missing.outcome_for_no_result().status, ProbeStatus::Error);
     }
@@ -1312,10 +1222,10 @@ mod tests {
     #[test]
     fn every_probe_can_be_invoked() {
         for probe in BenchmarkProbe::ALL {
-            let _ = run_probe(probe, &fixture());
+            let _ = run_probe(probe, &fixture(), false);
         }
         assert_eq!(
-            run_probe(BenchmarkProbe::Mediainfo, Path::new("missing.jpg")).status,
+            run_probe(BenchmarkProbe::Mediainfo, Path::new("missing.jpg"), false).status,
             ProbeStatus::NoDate
         );
     }
@@ -1330,6 +1240,7 @@ mod tests {
             rounds: 2,
             probes: vec![BenchmarkProbe::Filesystem, BenchmarkProbe::ImageFlatify],
             fail_on_probe_error: false,
+            verbose: false,
         };
         let summary = run_benchmark(&options).unwrap();
         assert_eq!(summary.corpus_size, 1);
@@ -1354,6 +1265,7 @@ mod tests {
             rounds: 0,
             probes: vec![BenchmarkProbe::Filesystem],
             fail_on_probe_error: false,
+            verbose: false,
         };
         assert!(run_benchmark(&options)
             .unwrap_err()
@@ -1388,6 +1300,7 @@ mod tests {
             rounds: 1,
             probes: Vec::new(),
             fail_on_probe_error: false,
+            verbose: false,
         };
         let summary = run_benchmark_with(&options, |probe| ProbeAvailability {
             available: false,
