@@ -2,7 +2,7 @@
 
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use regex::Regex;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs;
 use std::path::Path;
@@ -11,9 +11,17 @@ use std::time::SystemTime;
 
 const EXIFTOOL_DATE_KEYS: &[(&str, &str)] = &[
     ("CreateDate", "-createdate"),
+    ("XMP:CreateDate", "-xmp:createdate"),
     ("DateTimeOriginal", "-datetimeoriginal"),
+    ("QuickTime:CreateDate", "-quicktime:createdate"),
     ("MediaCreateDate", "-mediacreatedate"),
+    ("QuickTime:MediaCreateDate", "-quicktime:mediacreatedate"),
     ("TrackCreateDate", "-trackcreatedate"),
+    ("QuickTime:TrackCreateDate", "-quicktime:trackcreatedate"),
+    ("Keys:CreationDate", "-keys:creationdate"),
+    ("CreationDate", "-creationdate"),
+    ("RIFF:DateTimeOriginal", "-riff:datetimeoriginal"),
+    ("IPTC:DateCreated", "-iptc:datecreated"),
     ("ModifyDate", "-modifydate"),
 ];
 
@@ -135,33 +143,15 @@ fn get_date_result_exiftool<P: AsRef<Path>>(
     runner: &dyn CommandRunner,
 ) -> Option<DateResult> {
     let path = filepath.as_ref();
-    let tz_re = Regex::new(r"[+-]\d{2}:\d{2}$").ok()?;
+    let args = exiftool_args(path);
+    let arg_refs: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
+    let output = runner.run("exiftool", &arg_refs).ok()?;
 
-    for (key, argument) in EXIFTOOL_DATE_KEYS {
-        let output = match runner.run(
-            "exiftool",
-            &[OsStr::new("-s3"), OsStr::new(argument), path.as_os_str()],
-        ) {
-            Ok(output) => output,
-            Err(_) => return None,
-        };
-
-        if !output.status.success() {
-            continue;
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let cleaned = tz_re.replace(stdout.trim(), "").trim().to_string();
-        if !cleaned.is_empty() && cleaned.starts_with(|character: char| character.is_ascii_digit())
-        {
-            return Some(DateResult {
-                date: cleaned,
-                source: DateSource::new("exiftool", key),
-            });
-        }
-    }
-
-    None
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout))
+        .and_then(|stdout| parse_exiftool_date(&stdout))
 }
 
 /// Extract date using GraphicsMagick CLI.
@@ -170,10 +160,9 @@ fn get_date_result_graphicsmagick<P: AsRef<Path>>(
     runner: &dyn CommandRunner,
 ) -> Option<DateResult> {
     let path = filepath.as_ref();
-
-    for key in GRAPHICSMAGICK_DATE_KEYS {
-        let format = format!("%[{key}]");
-        let output = match runner.run(
+    let format = graphicsmagick_format();
+    let output = runner
+        .run(
             "gm",
             &[
                 OsStr::new("identify"),
@@ -181,26 +170,88 @@ fn get_date_result_graphicsmagick<P: AsRef<Path>>(
                 OsStr::new(&format),
                 path.as_os_str(),
             ],
-        ) {
-            Ok(output) => output,
-            Err(_) => return None,
-        };
+        )
+        .ok()?;
 
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let trimmed = stdout.trim();
-            if !trimmed.is_empty()
-                && trimmed.starts_with(|character: char| character.is_ascii_digit())
-            {
-                return Some(DateResult {
-                    date: trimmed.to_string(),
-                    source: DateSource::new("graphicsmagick", key),
-                });
-            }
-        }
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout))
+        .and_then(|stdout| parse_graphicsmagick_date(&stdout))
+}
+
+fn exiftool_args(path: &Path) -> Vec<OsString> {
+    let mut args = vec![OsString::from("-T")];
+    args.extend(
+        EXIFTOOL_DATE_KEYS
+            .iter()
+            .map(|(_, argument)| OsString::from(argument)),
+    );
+    args.push(path.as_os_str().to_owned());
+    args
+}
+
+fn graphicsmagick_format() -> String {
+    GRAPHICSMAGICK_DATE_KEYS
+        .iter()
+        .map(|key| format!("%[{key}]"))
+        .collect::<Vec<_>>()
+        .join("\u{1f}")
+}
+
+fn parse_exiftool_date(stdout: &str) -> Option<DateResult> {
+    let values: Vec<_> = stdout.trim_end_matches(['\r', '\n']).split('\t').collect();
+
+    EXIFTOOL_DATE_KEYS
+        .iter()
+        .zip(values)
+        .find_map(|((key, _), value)| {
+            clean_date_value(value).map(|date| DateResult {
+                date,
+                source: DateSource::new("exiftool", key),
+            })
+        })
+}
+
+fn parse_graphicsmagick_date(stdout: &str) -> Option<DateResult> {
+    GRAPHICSMAGICK_DATE_KEYS
+        .iter()
+        .zip(stdout.split('\u{1f}'))
+        .find_map(|(key, value)| {
+            clean_date_value(value).map(|date| DateResult {
+                date,
+                source: DateSource::new("graphicsmagick", key),
+            })
+        })
+}
+
+fn clean_date_value(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed == "-" {
+        return None;
     }
 
-    None
+    let tz_re = Regex::new(r"[+-]\d{2}:\d{2}$").ok()?;
+    let cleaned = tz_re
+        .replace(trimmed.strip_suffix('Z').unwrap_or(trimmed), "")
+        .trim()
+        .to_string();
+    let formats = [
+        "%Y:%m:%d %H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y:%m:%d",
+        "%Y-%m-%d",
+        "%Y%m%d",
+    ];
+
+    formats
+        .iter()
+        .any(|format| {
+            NaiveDateTime::parse_from_str(&cleaned, format).is_ok()
+                || chrono::NaiveDate::parse_from_str(&cleaned, format).is_ok()
+        })
+        .then_some(cleaned)
 }
 
 pub fn get_date_string_mediainfo<P: AsRef<Path>>(
@@ -325,6 +376,10 @@ mod tests {
                 index: std::cell::RefCell::new(0),
             }
         }
+
+        fn calls(&self) -> usize {
+            *self.index.borrow()
+        }
     }
 
     impl CommandRunner for MockRunner {
@@ -379,6 +434,81 @@ mod tests {
             args.iter().map(|s| s.to_string()).collect(),
             make_output(success, stdout),
         )
+    }
+
+    fn mock_resp_bytes(program: &str, args: &[&str], success: bool, stdout: &[u8]) -> MockResponse {
+        let mut response = mock_resp(program, args, success, "");
+        response.2 .0.as_mut().unwrap().stdout = stdout.to_vec();
+        response
+    }
+
+    fn mock_exiftool(path: &str, success: bool, values: &[(&str, &str)]) -> MockResponse {
+        let args: Vec<String> = exiftool_args(Path::new(path))
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let output = EXIFTOOL_DATE_KEYS
+            .iter()
+            .map(|(_, argument)| {
+                values
+                    .iter()
+                    .find(|(candidate, _)| candidate == argument)
+                    .map(|(_, value)| *value)
+                    .unwrap_or("-")
+            })
+            .collect::<Vec<_>>()
+            .join("\t");
+        mock_resp("exiftool", &args, success, &output)
+    }
+
+    fn exiftool_argument_strings(path: &str) -> Vec<String> {
+        exiftool_args(Path::new(path))
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn mock_exiftool_output(path: &str, success: bool, output: &str) -> MockResponse {
+        let args: Vec<String> = exiftool_args(Path::new(path))
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        mock_resp("exiftool", &args, success, output)
+    }
+
+    fn mock_graphicsmagick(path: &str, success: bool, values: &[(&str, &str)]) -> MockResponse {
+        let format = graphicsmagick_format();
+        let output = GRAPHICSMAGICK_DATE_KEYS
+            .iter()
+            .map(|key| {
+                values
+                    .iter()
+                    .find(|(candidate, _)| candidate == key)
+                    .map(|(_, value)| *value)
+                    .unwrap_or("")
+            })
+            .collect::<Vec<_>>()
+            .join("\u{1f}");
+        mock_resp(
+            "gm",
+            &["identify", "-format", &format, path],
+            success,
+            &output,
+        )
+    }
+
+    fn mock_missing_exiftool(path: &str) -> MockResponse {
+        let mut response = mock_exiftool(path, true, &[]);
+        response.2 = (None, false);
+        response
+    }
+
+    fn mock_missing_graphicsmagick(path: &str) -> MockResponse {
+        let mut response = mock_graphicsmagick(path, true, &[]);
+        response.2 = (None, false);
+        response
     }
 
     #[test]
@@ -498,35 +628,24 @@ mod tests {
     // ExifTool tests
     #[test]
     fn test_exiftool_command_fails() {
-        let runner = MockRunner::new(vec![mock_resp(
-            "exiftool",
-            &["-s3", "-createdate", "test.jpg"],
-            false,
-            "",
-        )]);
+        let runner = MockRunner::new(vec![mock_exiftool("test.jpg", false, &[])]);
         let result = get_date_string_exiftool("test.jpg", &runner);
         assert!(result.is_none());
     }
 
     #[test]
     fn test_exiftool_empty_output() {
-        let runner = MockRunner::new(vec![mock_resp(
-            "exiftool",
-            &["-s3", "-createdate", "test.jpg"],
-            true,
-            "",
-        )]);
+        let runner = MockRunner::new(vec![mock_exiftool_output("test.jpg", true, "")]);
         let result = get_date_string_exiftool("test.jpg", &runner);
         assert!(result.is_none());
     }
 
     #[test]
     fn test_exiftool_with_timezone() {
-        let runner = MockRunner::new(vec![mock_resp(
-            "exiftool",
-            &["-s3", "-createdate", "test.jpg"],
+        let runner = MockRunner::new(vec![mock_exiftool(
+            "test.jpg",
             true,
-            "2023:01:01 12:00:00+02:00",
+            &[("-createdate", "2023:01:01 12:00:00+02:00")],
         )]);
         let result = get_date_string_exiftool("test.jpg", &runner);
         assert_eq!(result, Some("2023:01:01 12:00:00".to_string()));
@@ -534,11 +653,10 @@ mod tests {
 
     #[test]
     fn test_exiftool_timezone_only_result_empty() {
-        let runner = MockRunner::new(vec![mock_resp(
-            "exiftool",
-            &["-s3", "-createdate", "test.jpg"],
+        let runner = MockRunner::new(vec![mock_exiftool(
+            "test.jpg",
             true,
-            "+02:00",
+            &[("-createdate", "+02:00")],
         )]);
         let result = get_date_string_exiftool("test.jpg", &runner);
         assert!(result.is_none());
@@ -546,51 +664,190 @@ mod tests {
 
     #[test]
     fn test_exiftool_valid_date() {
-        let runner = MockRunner::new(vec![mock_resp(
-            "exiftool",
-            &["-s3", "-createdate", "test.jpg"],
+        let runner = MockRunner::new(vec![mock_exiftool(
+            "test.jpg",
             true,
-            "2023:01:01 12:00:00",
+            &[("-createdate", "2023:01:01 12:00:00")],
         )]);
         let result = get_date_string_exiftool("test.jpg", &runner);
         assert_eq!(result, Some("2023:01:01 12:00:00".to_string()));
     }
 
+    #[test]
+    fn test_exiftool_xmp_create_date() {
+        let runner = MockRunner::new(vec![mock_exiftool(
+            "test.jpg",
+            true,
+            &[("-xmp:createdate", "2024:05:06 07:08:09")],
+        )]);
+
+        let result = get_date_result_exiftool("test.jpg", &runner).unwrap();
+
+        assert_eq!(result.date, "2024:05:06 07:08:09");
+        assert_eq!(result.source, DateSource::new("exiftool", "XMP:CreateDate"));
+        assert_eq!(runner.calls(), 1);
+    }
+
+    #[test]
+    fn test_exiftool_parser_skips_invalid_values() {
+        let output = format!(
+            "unknown\t2024:05:06 07:08:09{}",
+            "\t-".repeat(EXIFTOOL_DATE_KEYS.len() - 2)
+        );
+
+        let result = parse_exiftool_date(&output).unwrap();
+
+        assert_eq!(result.date, "2024:05:06 07:08:09");
+        assert_eq!(result.source, DateSource::new("exiftool", "XMP:CreateDate"));
+    }
+
+    #[test]
+    fn test_exiftool_parser_rejects_truncated_output() {
+        assert!(parse_exiftool_date("").is_none());
+        assert!(parse_exiftool_date("not-a-date").is_none());
+        assert!(parse_exiftool_date("+02:00").is_none());
+        assert!(parse_exiftool_date("2023:13:99 25:61:61").is_none());
+        assert!(parse_exiftool_date("2023:01:01 invalid").is_none());
+        assert!(parse_exiftool_date("2023:01:01\nwarning").is_none());
+        assert!(parse_exiftool_date("\0").is_none());
+        assert!(parse_exiftool_date("999999999999999999").is_none());
+    }
+
+    #[test]
+    fn test_exiftool_parser_handles_output_framing_variants() {
+        for output in [
+            "-\t2024:05:06 07:08:09\r\n",
+            "-\t2024:05:06 07:08:09\tunexpected\textra\tfields\n",
+            "-\t  2024:05:06 07:08:09  \t-\r\n",
+        ] {
+            let result = parse_exiftool_date(output).unwrap();
+            assert_eq!(result.date, "2024:05:06 07:08:09");
+            assert_eq!(result.source, DateSource::new("exiftool", "XMP:CreateDate"));
+        }
+    }
+
+    #[test]
+    fn test_exiftool_parser_preserves_priority_with_duplicate_dates() {
+        let result = parse_exiftool_date("2025:01:02 03:04:05\t2024:01:02 03:04:05").unwrap();
+
+        assert_eq!(result.date, "2025:01:02 03:04:05");
+        assert_eq!(result.source, DateSource::new("exiftool", "CreateDate"));
+    }
+
+    #[test]
+    fn test_exiftool_invalid_utf8_falls_back_without_panicking() {
+        let args = exiftool_argument_strings("test.jpg");
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let runner = MockRunner::new(vec![mock_resp_bytes(
+            "exiftool",
+            &arg_refs,
+            true,
+            b"\xFF\xFE\t2024:05:06 07:08:09",
+        )]);
+
+        let result = get_date_result_exiftool("test.jpg", &runner).unwrap();
+
+        assert_eq!(result.date, "2024:05:06 07:08:09");
+        assert_eq!(result.source, DateSource::new("exiftool", "XMP:CreateDate"));
+    }
+
     // GraphicsMagick tests
     #[test]
     fn test_gm_command_fails() {
-        let runner = MockRunner::new(vec![mock_resp(
-            "gm",
-            &["identify", "-format", "%[EXIF:DateTime]", "test.jpg"],
-            false,
-            "",
-        )]);
+        let runner = MockRunner::new(vec![mock_graphicsmagick("test.jpg", false, &[])]);
         let result = get_date_string_graphicsmagick("test.jpg", &runner);
         assert!(result.is_none());
     }
 
     #[test]
     fn test_gm_empty_output() {
-        let runner = MockRunner::new(vec![mock_resp(
-            "gm",
-            &["identify", "-format", "%[EXIF:DateTime]", "test.jpg"],
-            true,
-            "",
-        )]);
+        let runner = MockRunner::new(vec![mock_graphicsmagick("test.jpg", true, &[])]);
         let result = get_date_string_graphicsmagick("test.jpg", &runner);
         assert!(result.is_none());
     }
 
     #[test]
     fn test_gm_valid_date() {
-        let runner = MockRunner::new(vec![mock_resp(
-            "gm",
-            &["identify", "-format", "%[EXIF:DateTime]", "test.jpg"],
+        let runner = MockRunner::new(vec![mock_graphicsmagick(
+            "test.jpg",
             true,
-            "2023:01:01 12:00:00",
+            &[("EXIF:DateTime", "2023:01:01 12:00:00")],
         )]);
         let result = get_date_string_graphicsmagick("test.jpg", &runner);
         assert_eq!(result, Some("2023:01:01 12:00:00".to_string()));
+        assert_eq!(runner.calls(), 1);
+    }
+
+    #[test]
+    fn test_graphicsmagick_parser_skips_invalid_values() {
+        let result =
+            parse_graphicsmagick_date("not-a-date\u{1f}2024:05:06 07:08:09\u{1f}\u{1f}\u{1f}")
+                .unwrap();
+
+        assert_eq!(result.date, "2024:05:06 07:08:09");
+        assert_eq!(
+            result.source,
+            DateSource::new("graphicsmagick", "EXIF:DateTimeOriginal")
+        );
+    }
+
+    #[test]
+    fn test_graphicsmagick_parser_rejects_malformed_output() {
+        assert!(parse_graphicsmagick_date("").is_none());
+        assert!(parse_graphicsmagick_date("not-a-date").is_none());
+        assert!(parse_graphicsmagick_date("+02:00").is_none());
+        assert!(parse_graphicsmagick_date("2023:02:30 12:00:00").is_none());
+        assert!(parse_graphicsmagick_date("20230101garbage").is_none());
+        assert!(parse_graphicsmagick_date("2023:01:01\nwarning").is_none());
+        assert!(parse_graphicsmagick_date("\0").is_none());
+        assert!(parse_graphicsmagick_date("999999999999999999").is_none());
+    }
+
+    #[test]
+    fn test_graphicsmagick_parser_handles_output_framing_variants() {
+        for output in [
+            "\u{1f}2024:05:06 07:08:09\n",
+            "\u{1f}2024:05:06 07:08:09\u{1f}unexpected\u{1f}extra",
+            "\u{1f}  2024:05:06 07:08:09  \u{1f}",
+        ] {
+            let result = parse_graphicsmagick_date(output).unwrap();
+            assert_eq!(result.date, "2024:05:06 07:08:09");
+            assert_eq!(
+                result.source,
+                DateSource::new("graphicsmagick", "EXIF:DateTimeOriginal")
+            );
+        }
+    }
+
+    #[test]
+    fn test_graphicsmagick_parser_preserves_priority_with_duplicate_dates() {
+        let result =
+            parse_graphicsmagick_date("2025:01:02 03:04:05\u{1f}2024:01:02 03:04:05").unwrap();
+
+        assert_eq!(result.date, "2025:01:02 03:04:05");
+        assert_eq!(
+            result.source,
+            DateSource::new("graphicsmagick", "EXIF:DateTime")
+        );
+    }
+
+    #[test]
+    fn test_graphicsmagick_invalid_utf8_falls_back_without_panicking() {
+        let format = graphicsmagick_format();
+        let runner = MockRunner::new(vec![mock_resp_bytes(
+            "gm",
+            &["identify", "-format", &format, "test.jpg"],
+            true,
+            b"\xFF\xFE\x1F2024:05:06 07:08:09",
+        )]);
+
+        let result = get_date_result_graphicsmagick("test.jpg", &runner).unwrap();
+
+        assert_eq!(result.date, "2024:05:06 07:08:09");
+        assert_eq!(
+            result.source,
+            DateSource::new("graphicsmagick", "EXIF:DateTimeOriginal")
+        );
     }
 
     // Integration tests for get_date_string_with_runner
@@ -642,12 +899,10 @@ mod tests {
         let path_str = test_file.to_string_lossy().to_string();
         let runner = MockRunner::new(vec![
             mock_missing("mediainfo", &["-f", &path_str]),
-            mock_resp("exiftool", &["-s3", "-createdate", &path_str], true, ""),
-            mock_resp(
-                "exiftool",
-                &["-s3", "-datetimeoriginal", &path_str],
+            mock_exiftool(
+                &path_str,
                 true,
-                "2023:02:03 04:05:06",
+                &[("-datetimeoriginal", "2023:02:03 04:05:06")],
             ),
         ]);
 
@@ -669,18 +924,11 @@ mod tests {
         let path_str = test_file.to_string_lossy().to_string();
         let runner = MockRunner::new(vec![
             mock_missing("mediainfo", &["-f", &path_str]),
-            mock_missing("exiftool", &["-s3", "-createdate", &path_str]),
-            mock_resp(
-                "gm",
-                &["identify", "-format", "%[EXIF:DateTime]", &path_str],
+            mock_exiftool(&path_str, false, &[]),
+            mock_graphicsmagick(
+                &path_str,
                 true,
-                "",
-            ),
-            mock_resp(
-                "gm",
-                &["identify", "-format", "%[EXIF:DateTimeOriginal]", &path_str],
-                true,
-                "2023:04:05 06:07:08",
+                &[("EXIF:DateTimeOriginal", "2023:04:05 06:07:08")],
             ),
         ]);
 
@@ -708,12 +956,7 @@ mod tests {
                 true,
                 "General\nComplete name: test.jpg",
             ),
-            mock_resp(
-                "exiftool",
-                &["-s3", "-createdate", &path_str],
-                true,
-                "2023:01:01 12:00:00",
-            ),
+            mock_exiftool(&path_str, true, &[("-createdate", "2023:01:01 12:00:00")]),
         ]);
         let result = get_date_string_with_runner(&test_file, &runner);
         assert_eq!(result, Some("2023-01-01-12-00-00".to_string()));
@@ -728,40 +971,19 @@ mod tests {
         fs::write(&test_file, "test").unwrap();
         let path_str = test_file.to_string_lossy().to_string();
 
-        let runner = MockRunner::new(vec![
-            mock_resp(
-                "mediainfo",
-                &["-f", &path_str],
-                true,
-                "General\nComplete name: test.jpg",
-            ),
-            mock_resp("exiftool", &["-s3", "-createdate", &path_str], true, ""),
-            mock_resp(
-                "exiftool",
-                &["-s3", "-datetimeoriginal", &path_str],
-                true,
-                "",
-            ),
-            mock_resp(
-                "exiftool",
-                &["-s3", "-mediacreatedate", &path_str],
-                true,
-                "",
-            ),
-            mock_resp(
-                "exiftool",
-                &["-s3", "-trackcreatedate", &path_str],
-                true,
-                "",
-            ),
-            mock_resp("exiftool", &["-s3", "-modifydate", &path_str], true, ""),
-            mock_resp(
-                "gm",
-                &["identify", "-format", "%[EXIF:DateTime]", &path_str],
-                true,
-                "2023:01:01 12:00:00",
-            ),
-        ]);
+        let mut responses = vec![mock_resp(
+            "mediainfo",
+            &["-f", &path_str],
+            true,
+            "General\nComplete name: test.jpg",
+        )];
+        responses.push(mock_exiftool(&path_str, true, &[]));
+        responses.push(mock_graphicsmagick(
+            &path_str,
+            true,
+            &[("EXIF:DateTime", "2023:01:01 12:00:00")],
+        ));
+        let runner = MockRunner::new(responses);
         let result = get_date_string_with_runner(&test_file, &runner);
         assert_eq!(result, Some("2023-01-01-12-00-00".to_string()));
 
@@ -775,40 +997,15 @@ mod tests {
         fs::write(&test_file, "test").unwrap();
         let path_str = test_file.to_string_lossy().to_string();
 
-        let runner = MockRunner::new(vec![
-            mock_resp(
-                "mediainfo",
-                &["-f", &path_str],
-                true,
-                "General\nComplete name: test.jpg",
-            ),
-            mock_resp("exiftool", &["-s3", "-createdate", &path_str], true, ""),
-            mock_resp(
-                "exiftool",
-                &["-s3", "-datetimeoriginal", &path_str],
-                true,
-                "",
-            ),
-            mock_resp(
-                "exiftool",
-                &["-s3", "-mediacreatedate", &path_str],
-                true,
-                "",
-            ),
-            mock_resp(
-                "exiftool",
-                &["-s3", "-trackcreatedate", &path_str],
-                true,
-                "",
-            ),
-            mock_resp("exiftool", &["-s3", "-modifydate", &path_str], true, ""),
-            mock_resp(
-                "gm",
-                &["identify", "-format", "%[EXIF:DateTime]", &path_str],
-                true,
-                "",
-            ),
-        ]);
+        let mut responses = vec![mock_resp(
+            "mediainfo",
+            &["-f", &path_str],
+            true,
+            "General\nComplete name: test.jpg",
+        )];
+        responses.push(mock_exiftool(&path_str, true, &[]));
+        responses.push(mock_graphicsmagick(&path_str, true, &[]));
+        let runner = MockRunner::new(responses);
         let result = get_date_string_with_runner(&test_file, &runner);
         assert!(result.is_some());
         let date_str = result.unwrap();
@@ -833,12 +1030,7 @@ mod tests {
                 true,
                 "Encoded date: not-a-date",
             ),
-            mock_resp(
-                "exiftool",
-                &["-s3", "-createdate", &path_str],
-                true,
-                "2023:01:01 12:00:00",
-            ),
+            mock_exiftool(&path_str, true, &[("-createdate", "2023:01:01 12:00:00")]),
         ]);
         let result = get_date_string_with_runner(&test_file, &runner);
         assert_eq!(result, Some("2023-01-01-12-00-00".to_string()));
@@ -853,45 +1045,23 @@ mod tests {
         fs::write(&test_file, "test").unwrap();
         let path_str = test_file.to_string_lossy().to_string();
 
-        let runner = MockRunner::new(vec![
-            mock_resp(
-                "mediainfo",
-                &["-f", &path_str],
-                true,
-                "General\nComplete name: test.jpg",
-            ),
-            mock_resp(
-                "exiftool",
-                &["-s3", "-createdate", &path_str],
-                true,
-                "unknown date",
-            ),
-            mock_resp(
-                "exiftool",
-                &["-s3", "-datetimeoriginal", &path_str],
-                true,
-                "",
-            ),
-            mock_resp(
-                "exiftool",
-                &["-s3", "-mediacreatedate", &path_str],
-                true,
-                "",
-            ),
-            mock_resp(
-                "exiftool",
-                &["-s3", "-trackcreatedate", &path_str],
-                true,
-                "",
-            ),
-            mock_resp("exiftool", &["-s3", "-modifydate", &path_str], true, ""),
-            mock_resp(
-                "gm",
-                &["identify", "-format", "%[EXIF:DateTime]", &path_str],
-                true,
-                "2023:01:01 12:00:00",
-            ),
-        ]);
+        let mut responses = vec![mock_resp(
+            "mediainfo",
+            &["-f", &path_str],
+            true,
+            "General\nComplete name: test.jpg",
+        )];
+        responses.push(mock_exiftool(
+            &path_str,
+            true,
+            &[("-createdate", "unknown date")],
+        ));
+        responses.push(mock_graphicsmagick(
+            &path_str,
+            true,
+            &[("EXIF:DateTime", "2023:01:01 12:00:00")],
+        ));
+        let runner = MockRunner::new(responses);
         let result = get_date_string_with_runner(&test_file, &runner);
         assert_eq!(result, Some("2023-01-01-12-00-00".to_string()));
 
@@ -905,40 +1075,19 @@ mod tests {
         fs::write(&test_file, "test").unwrap();
         let path_str = test_file.to_string_lossy().to_string();
 
-        let runner = MockRunner::new(vec![
-            mock_resp(
-                "mediainfo",
-                &["-f", &path_str],
-                true,
-                "General\nComplete name: test.jpg",
-            ),
-            mock_resp("exiftool", &["-s3", "-createdate", &path_str], true, ""),
-            mock_resp(
-                "exiftool",
-                &["-s3", "-datetimeoriginal", &path_str],
-                true,
-                "",
-            ),
-            mock_resp(
-                "exiftool",
-                &["-s3", "-mediacreatedate", &path_str],
-                true,
-                "",
-            ),
-            mock_resp(
-                "exiftool",
-                &["-s3", "-trackcreatedate", &path_str],
-                true,
-                "",
-            ),
-            mock_resp("exiftool", &["-s3", "-modifydate", &path_str], true, ""),
-            mock_resp(
-                "gm",
-                &["identify", "-format", "%[EXIF:DateTime]", &path_str],
-                true,
-                "unknown",
-            ),
-        ]);
+        let mut responses = vec![mock_resp(
+            "mediainfo",
+            &["-f", &path_str],
+            true,
+            "General\nComplete name: test.jpg",
+        )];
+        responses.push(mock_exiftool(&path_str, true, &[]));
+        responses.push(mock_graphicsmagick(
+            &path_str,
+            true,
+            &[("EXIF:DateTime", "unknown")],
+        ));
+        let runner = MockRunner::new(responses);
         let result = get_date_string_with_runner(&test_file, &runner);
         assert!(result.is_some());
         let date_str = result.unwrap();
@@ -951,28 +1100,42 @@ mod tests {
 
     #[test]
     fn test_get_date_string_final_none_when_no_metadata() {
+        let runner = MockRunner::new(Vec::new());
+        let result = get_date_string_with_runner("nonexistent.jpg", &runner);
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_parser_error_does_not_block_next_file() {
+        let (first, first_path) = temp_file("test_parser_error_first.jpg");
+        let (second, second_path) = temp_file("test_parser_error_second.jpg");
         let runner = MockRunner::new(vec![
             mock_resp(
                 "mediainfo",
-                &["-f", "nonexistent.jpg"],
+                &["-f", &first_path],
                 true,
-                "General\nComplete name: test.jpg",
+                "General\nComplete name: first.jpg",
             ),
+            mock_exiftool_output(&first_path, true, "not-a-date"),
+            mock_graphicsmagick(&first_path, true, &[("EXIF:DateTime", "also-not-a-date")]),
             mock_resp(
-                "exiftool",
-                &["-s3", "-createdate", "nonexistent.jpg"],
+                "mediainfo",
+                &["-f", &second_path],
                 true,
-                "",
-            ),
-            mock_resp(
-                "gm",
-                &["identify", "-format", "%[EXIF:DateTime]", "nonexistent.jpg"],
-                true,
-                "",
+                "Recorded date: 2025:06:07 08:09:10",
             ),
         ]);
-        let result = get_date_string_with_runner("nonexistent.jpg", &runner);
-        assert!(result.is_none());
+
+        assert!(get_date_result_with_runner(&first, &runner).is_some());
+        let second_result = get_date_result_with_runner(&second, &runner).unwrap();
+
+        assert_eq!(second_result.date, "2025-06-07-08-09-10");
+        assert_eq!(
+            second_result.source,
+            DateSource::new("mediainfo", "Recorded date")
+        );
+        fs::remove_file(&first).unwrap();
+        fs::remove_file(&second).unwrap();
     }
 
     /// Response for a tool that is not installed: the runner returns an error.
@@ -1000,19 +1163,13 @@ mod tests {
 
     #[test]
     fn test_exiftool_not_available() {
-        let runner = MockRunner::new(vec![mock_missing(
-            "exiftool",
-            &["-s3", "-createdate", "test.jpg"],
-        )]);
+        let runner = MockRunner::new(vec![mock_missing_exiftool("test.jpg")]);
         assert!(get_date_string_exiftool("test.jpg", &runner).is_none());
     }
 
     #[test]
     fn test_gm_not_available() {
-        let runner = MockRunner::new(vec![mock_missing(
-            "gm",
-            &["identify", "-format", "%[EXIF:DateTime]", "test.jpg"],
-        )]);
+        let runner = MockRunner::new(vec![mock_missing_graphicsmagick("test.jpg")]);
         assert!(get_date_string_graphicsmagick("test.jpg", &runner).is_none());
     }
 
@@ -1054,11 +1211,10 @@ mod tests {
 
     #[test]
     fn test_exiftool_with_negative_timezone() {
-        let runner = MockRunner::new(vec![mock_resp(
-            "exiftool",
-            &["-s3", "-createdate", "test.jpg"],
+        let runner = MockRunner::new(vec![mock_exiftool(
+            "test.jpg",
             true,
-            "2023:01:01 12:00:00-05:00\n",
+            &[("-createdate", "2023:01:01 12:00:00-05:00")],
         )]);
         let result = get_date_string_exiftool("test.jpg", &runner);
         assert_eq!(result, Some("2023:01:01 12:00:00".to_string()));
@@ -1066,11 +1222,10 @@ mod tests {
 
     #[test]
     fn test_gm_output_is_trimmed() {
-        let runner = MockRunner::new(vec![mock_resp(
-            "gm",
-            &["identify", "-format", "%[EXIF:DateTime]", "test.jpg"],
+        let runner = MockRunner::new(vec![mock_graphicsmagick(
+            "test.jpg",
             true,
-            "  2023:01:01 12:00:00\n",
+            &[("EXIF:DateTime", "  2023:01:01 12:00:00\n")],
         )]);
         let result = get_date_string_graphicsmagick("test.jpg", &runner);
         assert_eq!(result, Some("2023:01:01 12:00:00".to_string()));
@@ -1082,12 +1237,7 @@ mod tests {
         let (file, p) = temp_file("test_chain_mi_missing.jpg");
         let runner = MockRunner::new(vec![
             mock_missing("mediainfo", &["-f", &p]),
-            mock_resp(
-                "exiftool",
-                &["-s3", "-createdate", &p],
-                true,
-                "2023:01:01 12:00:00",
-            ),
+            mock_exiftool(&p, true, &[("-createdate", "2023:01:01 12:00:00")]),
         ]);
         let result = get_date_string_with_runner(&file, &runner);
         assert_eq!(result, Some("2023-01-01-12-00-00".to_string()));
@@ -1099,13 +1249,8 @@ mod tests {
         let (file, p) = temp_file("test_chain_mi_et_missing.jpg");
         let runner = MockRunner::new(vec![
             mock_missing("mediainfo", &["-f", &p]),
-            mock_missing("exiftool", &["-s3", "-createdate", &p]),
-            mock_resp(
-                "gm",
-                &["identify", "-format", "%[EXIF:DateTime]", &p],
-                true,
-                "2022:02:02 02:02:02",
-            ),
+            mock_missing_exiftool(&p),
+            mock_graphicsmagick(&p, true, &[("EXIF:DateTime", "2022:02:02 02:02:02")]),
         ]);
         let result = get_date_string_with_runner(&file, &runner);
         assert_eq!(result, Some("2022-02-02-02-02-02".to_string()));
@@ -1117,13 +1262,8 @@ mod tests {
         let (file, p) = temp_file("test_chain_mi_fail_et_missing.jpg");
         let runner = MockRunner::new(vec![
             mock_resp("mediainfo", &["-f", &p], false, ""),
-            mock_missing("exiftool", &["-s3", "-createdate", &p]),
-            mock_resp(
-                "gm",
-                &["identify", "-format", "%[EXIF:DateTime]", &p],
-                true,
-                "2021:03:03 03:03:03",
-            ),
+            mock_missing_exiftool(&p),
+            mock_graphicsmagick(&p, true, &[("EXIF:DateTime", "2021:03:03 03:03:03")]),
         ]);
         let result = get_date_string_with_runner(&file, &runner);
         assert_eq!(result, Some("2021-03-03-03-03-03".to_string()));
@@ -1136,12 +1276,7 @@ mod tests {
         // gm has no response queued; reaching it would return an error and fail the assertion.
         let runner = MockRunner::new(vec![
             mock_missing("mediainfo", &["-f", &p]),
-            mock_resp(
-                "exiftool",
-                &["-s3", "-createdate", &p],
-                true,
-                "2024:04:04 04:04:04+01:00",
-            ),
+            mock_exiftool(&p, true, &[("-createdate", "2024:04:04 04:04:04+01:00")]),
         ]);
         let result = get_date_string_with_runner(&file, &runner);
         assert_eq!(result, Some("2024-04-04-04-04-04".to_string()));
@@ -1153,8 +1288,8 @@ mod tests {
         let (file, p) = temp_file("test_chain_all_missing.jpg");
         let runner = MockRunner::new(vec![
             mock_missing("mediainfo", &["-f", &p]),
-            mock_missing("exiftool", &["-s3", "-createdate", &p]),
-            mock_missing("gm", &["identify", "-format", "%[EXIF:DateTime]", &p]),
+            mock_missing_exiftool(&p),
+            mock_missing_graphicsmagick(&p),
         ]);
         let result = get_date_string_with_runner(&file, &runner).unwrap();
         assert!(Regex::new(r"^\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}$")

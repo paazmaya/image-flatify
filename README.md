@@ -18,6 +18,8 @@ This tool will solve that step in the process when renaming and organising image
 
 The given directory will be searched recursively for media files and they all will be renamed to the given directory.
 Those directories which are touched during the operation, in case they will be empty after the rename, will be deleted.
+File discovery supports common image, camera RAW, video, and audio extensions, including
+AVIF, CR3, DNG, NEF, M2TS, M4V, WebM, FLAC, M4A, and Opus.
 
 ```mermaid
 flowchart TD
