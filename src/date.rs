@@ -1,6 +1,8 @@
 //! Date string extraction module using 3rd-party CLI tools (MediaInfo, ExifTool, GraphicsMagick, ffprobe) and filesystem metadata.
 
-use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
+use jiff::civil::{Date, DateTime};
+use jiff::tz::TimeZone;
+use jiff::ZonedDateTime;
 use regex::Regex;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -111,8 +113,12 @@ pub fn get_date_result_mediainfo<P: AsRef<Path>>(
                 let time_part = &caps[2];
                 let formatted = format!("{date_part} {time_part}");
 
-                if let Ok(naive) = NaiveDateTime::parse_from_str(&formatted, "%Y-%m-%d %H:%M:%S") {
-                    let ts = Utc.from_utc_datetime(&naive).timestamp_millis();
+                if let Ok(datetime) = DateTime::strptime("%Y-%m-%d %H:%M:%S", &formatted) {
+                    let ts = datetime
+                        .to_zoned_datetime(TimeZone::UTC)
+                        .ok()
+                        .map(|zoned| zoned.timestamp().as_millisecond())
+                        .unwrap_or_default();
                     if ts > 0 {
                         let key = line
                             .split_once(':')
@@ -358,22 +364,19 @@ fn clean_date_value(value: &str) -> Option<String> {
         .replace(trimmed.strip_suffix('Z').unwrap_or(trimmed), "")
         .trim()
         .to_string();
-    let formats = [
+    let valid_datetime = [
         "%Y:%m:%d %H:%M:%S",
         "%Y-%m-%d %H:%M:%S",
         "%Y-%m-%dT%H:%M:%S",
-        "%Y:%m:%d",
-        "%Y-%m-%d",
-        "%Y%m%d",
-    ];
+    ]
+    .iter()
+    .any(|format| DateTime::strptime(format, &cleaned).is_ok());
 
-    formats
+    let valid_date = ["%Y:%m:%d", "%Y-%m-%d", "%Y%m%d"]
         .iter()
-        .any(|format| {
-            NaiveDateTime::parse_from_str(&cleaned, format).is_ok()
-                || chrono::NaiveDate::parse_from_str(&cleaned, format).is_ok()
-        })
-        .then_some(cleaned)
+        .any(|format| Date::strptime(format, &cleaned).is_ok());
+
+    (valid_datetime || valid_date).then_some(cleaned)
 }
 
 pub fn get_date_string_mediainfo<P: AsRef<Path>>(
@@ -477,9 +480,9 @@ pub fn get_date_result_filesystem<P: AsRef<Path>>(filepath: P) -> Option<DateRes
     let modified = metadata.modified();
     let (system_time, key) = resolve_file_time_with_source(created, modified, SystemTime::now());
 
-    let dt: DateTime<Local> = system_time.into();
+    let zoned = ZonedDateTime::try_from(system_time).ok()?;
     Some(DateResult {
-        date: dt.format("%Y-%m-%d-%H-%M-%S").to_string(),
+        date: zoned.strftime("%Y-%m-%d-%H-%M-%S").to_string(),
         source: DateSource::new("filesystem", key),
     })
 }
@@ -731,8 +734,8 @@ mod tests {
 
         let metadata = fs::metadata(&test_file).unwrap();
         let created = metadata.created().unwrap();
-        let dt: DateTime<Local> = created.into();
-        let expected = dt.format("%Y-%m-%d-%H-%M-%S").to_string();
+        let zoned = ZonedDateTime::try_from(created).unwrap();
+        let expected = zoned.strftime("%Y-%m-%d-%H-%M-%S").to_string();
 
         let date = get_date_string(&test_file);
         assert!(date.is_some());

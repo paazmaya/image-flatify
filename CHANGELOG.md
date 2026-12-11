@@ -7,6 +7,7 @@ It follows the guidance from https://keepachangelog.com/en/1.0.0/.
 
 - Expand supported file suffixes to include AVIF and camera RAW images, additional video formats, and audio formats such as FLAC, M4A, and Opus
 - Add [ffprobe](https://ffmpeg.org/ffprobe.html) (shipped with ffmpeg) as the 4th date-extraction tool, inserted before the filesystem fallback; it checks format tags and then stream tags for creation and date metadata
+- Replace `chrono` with `jiff` for date parsing and filesystem timestamp formatting, due to [RUSTSEC-2026-0543](https://osv.dev/vulnerability/RUSTSEC-2026-0543)
 
 ## `v6.3.0` (2026-12-08)
 
