@@ -33,15 +33,6 @@ const GRAPHICSMAGICK_DATE_KEYS: &[&str] = &[
     "date:modify",
 ];
 
-/// JSON tag paths that ffprobe may carry a creation date in, checked in priority order.
-#[allow(dead_code)]
-const FFPROBE_DATE_KEYS: &[&str] = &[
-    "format.tags.creation_time",
-    "format.tags.date",
-    "streams[*].tags.creation_time",
-    "streams[*].tags.date",
-];
-
 /// Tool and metadata key that supplied a detected date.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DateSource {
@@ -235,88 +226,66 @@ fn strip_subseconds(value: &str) -> String {
         // Everything up to the dot, then skip digits; keep whatever follows (Z, +HH:MM, etc.).
         let before = &value[..dot_pos];
         let after_dot = &value[dot_pos + 1..];
-        let remainder: &str = after_dot
-            .trim_start_matches(|c: char| c.is_ascii_digit());
+        let remainder: &str = after_dot.trim_start_matches(|c: char| c.is_ascii_digit());
         format!("{before}{remainder}")
     } else {
         value.to_string()
     }
 }
 
-fn parse_ffprobe_date(stdout: &str) -> Option<DateResult> {
+pub(crate) fn parse_ffprobe_date(stdout: &str) -> Option<DateResult> {
     let json: serde_json::Value = serde_json::from_str(stdout).ok()?;
 
-    // Priority 1: format.tags.creation_time
-    if let Some(v) = json
+    if let Some(result) = json
         .get("format")
         .and_then(|f| f.get("tags"))
-        .and_then(|t| t.get("creation_time"))
-        .and_then(|v| v.as_str())
+        .and_then(|tags| parse_ffprobe_tags(tags, "format.tags"))
     {
-        let stripped = strip_subseconds(v);
-        if let Some(date) = clean_date_value(&stripped) {
-            return Some(DateResult {
-                date,
-                source: DateSource::new("ffprobe", "format.tags.creation_time"),
-            });
-        }
+        return Some(result);
     }
 
-    // Priority 2: format.tags.date
-    if let Some(v) = json
-        .get("format")
-        .and_then(|f| f.get("tags"))
-        .and_then(|t| t.get("date"))
-        .and_then(|v| v.as_str())
-    {
-        let stripped = strip_subseconds(v);
-        if let Some(date) = clean_date_value(&stripped) {
-            return Some(DateResult {
-                date,
-                source: DateSource::new("ffprobe", "format.tags.date"),
-            });
-        }
-    }
-
-    // Priority 3 & 4: iterate streams
     if let Some(streams) = json.get("streams").and_then(|s| s.as_array()) {
         for (i, stream) in streams.iter().enumerate() {
-            // Priority 3: streams[i].tags.creation_time
-            if let Some(v) = stream
+            if let Some(result) = stream
                 .get("tags")
-                .and_then(|t| t.get("creation_time"))
-                .and_then(|v| v.as_str())
+                .and_then(|tags| parse_ffprobe_tags(tags, &format!("streams[{i}].tags")))
             {
-                let stripped = strip_subseconds(v);
-                if let Some(date) = clean_date_value(&stripped) {
-                    return Some(DateResult {
-                        date,
-                        source: DateSource::new(
-                            "ffprobe",
-                            &format!("streams[{i}].tags.creation_time"),
-                        ),
-                    });
-                }
-            }
-
-            // Priority 4: streams[i].tags.date
-            if let Some(v) = stream
-                .get("tags")
-                .and_then(|t| t.get("date"))
-                .and_then(|v| v.as_str())
-            {
-                let stripped = strip_subseconds(v);
-                if let Some(date) = clean_date_value(&stripped) {
-                    return Some(DateResult {
-                        date,
-                        source: DateSource::new("ffprobe", &format!("streams[{i}].tags.date")),
-                    });
-                }
+                return Some(result);
             }
         }
     }
-
     None
+}
+
+fn parse_ffprobe_tags(tags: &serde_json::Value, path: &str) -> Option<DateResult> {
+    let tags = tags.as_object()?;
+    let date_for = |key: &str, value: &serde_json::Value| {
+        let date = clean_date_value(&strip_subseconds(value.as_str()?))?;
+        Some(DateResult {
+            date,
+            source: DateSource::new("ffprobe", &format!("{path}.{key}")),
+        })
+    };
+
+    for wanted in ["creation_time", "date"] {
+        if let Some(result) = tags
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(wanted))
+            .find_map(|(key, value)| date_for(key, value))
+        {
+            return Some(result);
+        }
+    }
+
+    tags.iter()
+        .filter(|(key, _)| {
+            let key = key.to_ascii_lowercase();
+            key == "creationdate"
+                || key == "date_eng"
+                || key.ends_with(".creationdate")
+                || key.contains("quicktime") && (key.contains("creation") || key.contains("date"))
+        })
+        .find_map(|(key, value)| date_for(key, value))
 }
 
 fn exiftool_args(path: &Path) -> Vec<OsString> {
@@ -1139,6 +1108,25 @@ mod tests {
         assert_eq!(
             result.source,
             DateSource::new("ffprobe", "format.tags.creation_time")
+        );
+    }
+
+    #[test]
+    fn test_ffprobe_alternate_tags_and_stream_fallback() {
+        let json = r#"{"format":{"tags":{"creation_time":"invalid","com.apple.quicktime.creationdate":"2023-07-04T15:30:00.123+03:00"}},"streams":[{"tags":{"date":"2020-01-02"}}]}"#;
+        let result = parse_ffprobe_date(json).unwrap();
+        assert_eq!(result.date, "2023-07-04T15:30:00");
+        assert_eq!(
+            result.source,
+            DateSource::new("ffprobe", "format.tags.com.apple.quicktime.creationdate")
+        );
+
+        let json = r#"{"format":{"tags":{}},"streams":[{},{"tags":{"DATE":"2021-05-06"}}]}"#;
+        let result = parse_ffprobe_date(json).unwrap();
+        assert_eq!(result.date, "2021-05-06");
+        assert_eq!(
+            result.source,
+            DateSource::new("ffprobe", "streams[1].tags.DATE")
         );
     }
 

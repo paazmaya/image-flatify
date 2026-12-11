@@ -105,8 +105,10 @@ The date of each media file is determined by trying these tools in order:
 
 Within each external tool, several ordered metadata keys are checked, including
 both created and non-created dates. The first valid value is used, while the
-original tool priority above is preserved. Verbose output identifies the exact
-winning tool and key, for example:
+original tool priority above is preserved.
+ffprobe can only use dates it exposes in format or stream tags; recognizing a
+file format does not guarantee that its embedded EXIF dates are exposed.
+Verbose output identifies the exact winning tool and key, for example:
 
 ```text
 Moving photos/album/DCIM_01.JPG --> 2026-09-24-13-45-06.JPG [exiftool: CreateDate]

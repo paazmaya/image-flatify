@@ -3,11 +3,10 @@
 use crate::date::{
     get_date_result_exiftool, get_date_result_filesystem, get_date_result_graphicsmagick,
     get_date_result_mediainfo, get_date_result_with_runner, normalize_extracted_date,
-    parse_extracted_date, CommandRunner, DateResult, DateSource, RealCommandRunner,
+    parse_ffprobe_date, CommandRunner, DateResult, RealCommandRunner,
 };
 use crate::{get_images, is_media};
 use clap::ValueEnum;
-use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
@@ -240,12 +239,7 @@ impl CommandRunner for ObservedRunner {
                 .iter()
                 .map(|arg| arg.to_string_lossy().into_owned())
                 .collect();
-            eprintln!(
-                "[{}] {} {}",
-                self.probe_name,
-                program,
-                args_str.join(" ")
-            );
+            eprintln!("[{}] {} {}", self.probe_name, program, args_str.join(" "));
         }
         let output = RealCommandRunner.run(program, args);
         let observation = match &output {
@@ -361,7 +355,10 @@ fn run_benchmark_with(
                 let availability = &availability[&probe];
                 let (outcome, elapsed_ns) = if availability.available {
                     let started = Instant::now();
-                    (run_probe(probe, file, options.verbose), started.elapsed().as_nanos())
+                    (
+                        run_probe(probe, file, options.verbose),
+                        started.elapsed().as_nanos(),
+                    )
                 } else {
                     (ProbeOutcome::unavailable(&availability.error), 0)
                 };
@@ -558,7 +555,7 @@ fn run_ffprobe(file: &Path, runner: &dyn CommandRunner) -> ProbeOutcome {
     if !output.status.success() {
         return command_exit_error("ffprobe", &output);
     }
-    parse_ffprobe_date(&output.stdout)
+    parse_ffprobe_date(&String::from_utf8_lossy(&output.stdout))
         .map(ProbeOutcome::success)
         .unwrap_or_else(ProbeOutcome::no_date)
 }
@@ -581,54 +578,6 @@ fn ffprobe_args(file: &Path) -> Vec<OsString> {
         OsString::from("json"),
         file.as_os_str().to_owned(),
     ]
-}
-
-fn parse_ffprobe_date(stdout: &[u8]) -> Option<DateResult> {
-    let value: Value = serde_json::from_slice(stdout).ok()?;
-    let mut candidates = Vec::new();
-    find_date_values(&value, "format", &mut candidates);
-    candidates
-        .into_iter()
-        .find_map(|(key, value)| date_result_from_raw("ffprobe", &key, &value))
-}
-
-fn find_date_values(value: &Value, path: &str, candidates: &mut Vec<(String, String)>) {
-    match value {
-        Value::Object(object) => {
-            for (key, child) in object {
-                let child_path = format!("{path}.{key}");
-                if is_date_key(key) {
-                    if let Some(raw) = child.as_str() {
-                        candidates.push((child_path.clone(), raw.to_string()));
-                    }
-                }
-                find_date_values(child, &child_path, candidates);
-            }
-        }
-        Value::Array(values) => {
-            for (index, child) in values.iter().enumerate() {
-                find_date_values(child, &format!("{path}[{index}]"), candidates);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn date_result_from_raw(tool: &str, key: &str, raw: &str) -> Option<DateResult> {
-    parse_extracted_date(raw).map(|date| DateResult {
-        date,
-        source: DateSource::new(tool, key),
-    })
-}
-
-fn is_date_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
-    key == "date"
-        || key == "creationdate"
-        || key == "creation_time"
-        || key == "date_eng"
-        || key.ends_with(".creationdate")
-        || key.contains("quicktime") && (key.contains("creation") || key.contains("date"))
 }
 
 fn aggregate_measurements(measurements: &[Measurement]) -> Vec<AggregateRow> {
@@ -1002,11 +951,12 @@ fn bounded_message(message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::date::DateSource;
     use std::fs;
     use std::io;
     #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt;
-    use std::process::ExitStatus;
+
     use tempfile::tempdir;
 
     struct MockRunner {
@@ -1096,36 +1046,13 @@ mod tests {
 
     #[test]
     fn parses_ffprobe_creation_dates() {
-        let stdout = br#"{
-            "format": {"tags": {"creation_time": "2024:05:06 07:08:09Z"}},
-            "streams": [{"tags": {"date": "2023-01-02 03:04:05"}}]
-        }"#;
-        let result = parse_ffprobe_date(stdout).unwrap();
-        assert_eq!(result.date, "2024:05:06 07:08:09");
-        assert_eq!(result.source.tool, "ffprobe");
-        assert!(result.source.key.ends_with("creation_time"));
-    }
-
-    #[test]
-    fn parses_ffprobe_edge_cases_and_nested_arrays() {
-        assert!(parse_ffprobe_date(b"not json").is_none());
-        assert!(parse_ffprobe_date(br#"{"format":{"tags":{"date":"invalid"}}}"#).is_none());
-        let mut candidates = Vec::new();
-        find_date_values(
-            &serde_json::json!({
-                "streams": [{"tags": {"creation_time": "2024:01:02 03:04:05"}}],
-                "ignored": true,
-                "date": 123
-            }),
-            "root",
-            &mut candidates,
-        );
+        let stdout = br#"{"streams":[{"tags":{"creation_time":"2023-07-04T15:30:00.000000Z"}}],"format":{"tags":{"creation_time":"2023-07-04T15:30:00.000000Z"}}}"#;
+        let outcome = run_ffprobe(Path::new("x.mov"), &MockRunner::ok(stdout, &[]));
+        let result = outcome.result.unwrap();
+        assert_eq!(result.date, "2023-07-04T15-30-00");
         assert_eq!(
-            candidates,
-            vec![(
-                "root.streams[0].tags.creation_time".to_string(),
-                "2024:01:02 03:04:05".to_string()
-            )]
+            result.source,
+            DateSource::new("ffprobe", "format.tags.creation_time")
         );
     }
 
