@@ -1,4 +1,4 @@
-//! Date string extraction module using 3rd-party CLI tools (MediaInfo, ExifTool, GraphicsMagick) and filesystem metadata.
+//! Date string extraction module using 3rd-party CLI tools (MediaInfo, ExifTool, GraphicsMagick, ffprobe) and filesystem metadata.
 
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use regex::Regex;
@@ -31,6 +31,15 @@ const GRAPHICSMAGICK_DATE_KEYS: &[&str] = &[
     "EXIF:DateTimeDigitized",
     "date:create",
     "date:modify",
+];
+
+/// JSON tag paths that ffprobe may carry a creation date in, checked in priority order.
+#[allow(dead_code)]
+const FFPROBE_DATE_KEYS: &[&str] = &[
+    "format.tags.creation_time",
+    "format.tags.date",
+    "streams[*].tags.creation_time",
+    "streams[*].tags.date",
 ];
 
 /// Tool and metadata key that supplied a detected date.
@@ -181,6 +190,135 @@ pub fn get_date_result_graphicsmagick<P: AsRef<Path>>(
         .and_then(|stdout| parse_graphicsmagick_date(&stdout))
 }
 
+/// Extract date using ffprobe CLI.
+pub fn get_date_result_ffprobe<P: AsRef<Path>>(
+    filepath: P,
+    runner: &dyn CommandRunner,
+) -> Option<DateResult> {
+    let path = filepath.as_ref();
+    let output = runner
+        .run(
+            "ffprobe",
+            &[
+                OsStr::new("-v"),
+                OsStr::new("quiet"),
+                OsStr::new("-print_format"),
+                OsStr::new("json"),
+                OsStr::new("-show_format"),
+                OsStr::new("-show_streams"),
+                path.as_os_str(),
+            ],
+        )
+        .ok()?;
+
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout))
+        .and_then(|stdout| parse_ffprobe_date(&stdout))
+}
+
+pub fn get_date_string_ffprobe<P: AsRef<Path>>(
+    filepath: P,
+    runner: &dyn CommandRunner,
+) -> Option<String> {
+    get_date_result_ffprobe(filepath, runner).map(|result| result.date)
+}
+
+fn strip_subseconds(value: &str) -> String {
+    // Strip fractional seconds (e.g. ".000000") that appear before an optional Z or offset.
+    // We only strip if the value contains a 'T', i.e. it is an ISO 8601 datetime.
+    if !value.contains('T') {
+        return value.to_string();
+    }
+    if let Some(dot_pos) = value.find('.') {
+        // Everything up to the dot, then skip digits; keep whatever follows (Z, +HH:MM, etc.).
+        let before = &value[..dot_pos];
+        let after_dot = &value[dot_pos + 1..];
+        let remainder: &str = after_dot
+            .trim_start_matches(|c: char| c.is_ascii_digit());
+        format!("{before}{remainder}")
+    } else {
+        value.to_string()
+    }
+}
+
+fn parse_ffprobe_date(stdout: &str) -> Option<DateResult> {
+    let json: serde_json::Value = serde_json::from_str(stdout).ok()?;
+
+    // Priority 1: format.tags.creation_time
+    if let Some(v) = json
+        .get("format")
+        .and_then(|f| f.get("tags"))
+        .and_then(|t| t.get("creation_time"))
+        .and_then(|v| v.as_str())
+    {
+        let stripped = strip_subseconds(v);
+        if let Some(date) = clean_date_value(&stripped) {
+            return Some(DateResult {
+                date,
+                source: DateSource::new("ffprobe", "format.tags.creation_time"),
+            });
+        }
+    }
+
+    // Priority 2: format.tags.date
+    if let Some(v) = json
+        .get("format")
+        .and_then(|f| f.get("tags"))
+        .and_then(|t| t.get("date"))
+        .and_then(|v| v.as_str())
+    {
+        let stripped = strip_subseconds(v);
+        if let Some(date) = clean_date_value(&stripped) {
+            return Some(DateResult {
+                date,
+                source: DateSource::new("ffprobe", "format.tags.date"),
+            });
+        }
+    }
+
+    // Priority 3 & 4: iterate streams
+    if let Some(streams) = json.get("streams").and_then(|s| s.as_array()) {
+        for (i, stream) in streams.iter().enumerate() {
+            // Priority 3: streams[i].tags.creation_time
+            if let Some(v) = stream
+                .get("tags")
+                .and_then(|t| t.get("creation_time"))
+                .and_then(|v| v.as_str())
+            {
+                let stripped = strip_subseconds(v);
+                if let Some(date) = clean_date_value(&stripped) {
+                    return Some(DateResult {
+                        date,
+                        source: DateSource::new(
+                            "ffprobe",
+                            &format!("streams[{i}].tags.creation_time"),
+                        ),
+                    });
+                }
+            }
+
+            // Priority 4: streams[i].tags.date
+            if let Some(v) = stream
+                .get("tags")
+                .and_then(|t| t.get("date"))
+                .and_then(|v| v.as_str())
+            {
+                let stripped = strip_subseconds(v);
+                if let Some(date) = clean_date_value(&stripped) {
+                    return Some(DateResult {
+                        date,
+                        source: DateSource::new("ffprobe", &format!("streams[{i}].tags.date")),
+                    });
+                }
+            }
+        }
+    }
+
+    None
+}
+
 fn exiftool_args(path: &Path) -> Vec<OsString> {
     let mut args = vec![OsString::from("-T")];
     args.extend(
@@ -281,7 +419,8 @@ pub fn get_date_string_graphicsmagick<P: AsRef<Path>>(
 /// 1. MediaInfo
 /// 2. ExifTool
 /// 3. GraphicsMagick
-/// 4. File creation / modification time fallback
+/// 4. ffprobe
+/// 5. File creation / modification time fallback
 pub fn get_date_string<P: AsRef<Path>>(filepath: P) -> Option<String> {
     get_date_result(filepath).map(|result| result.date)
 }
@@ -338,7 +477,13 @@ pub fn get_date_result_with_runner<P: AsRef<Path>>(
         return Some(result);
     }
 
-    // 4. File metadata fallback (creation / modification time)
+    // 4. ffprobe
+    if let Some(mut result) = get_date_result_ffprobe(path, runner) {
+        result.date = format_date_dashed(&result.date);
+        return Some(result);
+    }
+
+    // 5. File metadata fallback (creation / modification time)
     get_date_result_filesystem(path)
 }
 
@@ -524,6 +669,29 @@ mod tests {
 
     fn mock_missing_graphicsmagick(path: &str) -> MockResponse {
         let mut response = mock_graphicsmagick(path, true, &[]);
+        response.2 = (None, false);
+        response
+    }
+
+    fn mock_ffprobe(path: &str, success: bool, json_body: &str) -> MockResponse {
+        mock_resp(
+            "ffprobe",
+            &[
+                "-v",
+                "quiet",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+                path,
+            ],
+            success,
+            json_body,
+        )
+    }
+
+    fn mock_missing_ffprobe(path: &str) -> MockResponse {
+        let mut response = mock_ffprobe(path, true, "");
         response.2 = (None, false);
         response
     }
@@ -867,6 +1035,132 @@ mod tests {
         );
     }
 
+    // ffprobe tests
+    #[test]
+    fn test_ffprobe_command_fails() {
+        let runner = MockRunner::new(vec![mock_ffprobe("test.mp4", false, "")]);
+        let result = get_date_string_ffprobe("test.mp4", &runner);
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_ffprobe_invalid_json() {
+        let runner = MockRunner::new(vec![mock_ffprobe("test.mp4", true, "not valid json")]);
+        let result = get_date_string_ffprobe("test.mp4", &runner);
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_ffprobe_no_tags() {
+        let runner = MockRunner::new(vec![mock_ffprobe("test.mp4", true, "{}")]);
+        let result = get_date_string_ffprobe("test.mp4", &runner);
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_ffprobe_format_creation_time() {
+        let json = r#"{"format":{"tags":{"creation_time":"2023-01-01T12:00:00.000000Z"}}}"#;
+        let runner = MockRunner::new(vec![mock_ffprobe("test.mp4", true, json)]);
+        let result = get_date_result_ffprobe("test.mp4", &runner).unwrap();
+        assert_eq!(result.date, "2023-01-01T12:00:00");
+        assert_eq!(
+            result.source,
+            DateSource::new("ffprobe", "format.tags.creation_time")
+        );
+    }
+
+    #[test]
+    fn test_ffprobe_format_date_fallback() {
+        let json = r#"{"format":{"tags":{"date":"2022:06:15 10:30:00"}}}"#;
+        let runner = MockRunner::new(vec![mock_ffprobe("test.mp4", true, json)]);
+        let result = get_date_result_ffprobe("test.mp4", &runner).unwrap();
+        assert_eq!(result.date, "2022:06:15 10:30:00");
+        assert_eq!(
+            result.source,
+            DateSource::new("ffprobe", "format.tags.date")
+        );
+    }
+
+    #[test]
+    fn test_ffprobe_stream_creation_time() {
+        let json = r#"{"format":{"tags":{}},"streams":[{"tags":{"creation_time":"2021-05-05T08:00:00.000000Z"}}]}"#;
+        let runner = MockRunner::new(vec![mock_ffprobe("test.mp4", true, json)]);
+        let result = get_date_result_ffprobe("test.mp4", &runner).unwrap();
+        assert_eq!(result.date, "2021-05-05T08:00:00");
+        assert_eq!(
+            result.source,
+            DateSource::new("ffprobe", "streams[0].tags.creation_time")
+        );
+    }
+
+    #[test]
+    fn test_ffprobe_stream_date_fallback() {
+        let json = r#"{"format":{"tags":{}},"streams":[{"tags":{"date":"2020:03:03 03:03:03"}}]}"#;
+        let runner = MockRunner::new(vec![mock_ffprobe("test.mp4", true, json)]);
+        let result = get_date_result_ffprobe("test.mp4", &runner).unwrap();
+        assert_eq!(result.date, "2020:03:03 03:03:03");
+        assert_eq!(
+            result.source,
+            DateSource::new("ffprobe", "streams[0].tags.date")
+        );
+    }
+
+    #[test]
+    fn test_ffprobe_iso8601_trailing_z_stripped() {
+        let json = r#"{"format":{"tags":{"creation_time":"2023-07-04T15:30:00.000000Z"}}}"#;
+        let result = parse_ffprobe_date(json).unwrap();
+        assert_eq!(result.date, "2023-07-04T15:30:00");
+    }
+
+    #[test]
+    fn test_ffprobe_timezone_offset_stripped() {
+        let json = r#"{"format":{"tags":{"creation_time":"2023-01-01T12:00:00+05:30"}}}"#;
+        let result = parse_ffprobe_date(json).unwrap();
+        assert_eq!(result.date, "2023-01-01T12:00:00");
+    }
+
+    #[test]
+    fn test_ffprobe_invalid_date_values() {
+        for bad in &["N/A", "", "0000-00-00T00:00:00.000000Z"] {
+            let json = format!(r#"{{"format":{{"tags":{{"creation_time":"{}"}}}}}}"#, bad);
+            assert!(
+                parse_ffprobe_date(&json).is_none(),
+                "expected None for {:?}",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn test_ffprobe_priority_highest_key_wins() {
+        let json = r#"{"format":{"tags":{"creation_time":"2023-01-01T12:00:00Z","date":"2022:06:15 10:30:00"}}}"#;
+        let result = parse_ffprobe_date(json).unwrap();
+        assert_eq!(result.date, "2023-01-01T12:00:00");
+        assert_eq!(
+            result.source,
+            DateSource::new("ffprobe", "format.tags.creation_time")
+        );
+    }
+
+    #[test]
+    fn test_get_date_result_uses_ffprobe() {
+        let (file, p) = temp_file("test_uses_ffprobe.mp4");
+        let json = r#"{"format":{"tags":{"creation_time":"2024-08-08T08:08:08.000000Z"}}}"#;
+        let runner = MockRunner::new(vec![
+            mock_missing("mediainfo", &["-f", &p]),
+            mock_missing_exiftool(&p),
+            mock_missing_graphicsmagick(&p),
+            mock_ffprobe(&p, true, json),
+        ]);
+        let result = get_date_result_with_runner(&file, &runner).unwrap();
+        assert_eq!(result.date, "2024-08-08T08-08-08");
+        assert_eq!(
+            result.source,
+            DateSource::new("ffprobe", "format.tags.creation_time")
+        );
+        fs::remove_file(&file).unwrap();
+    }
+
     // Integration tests for get_date_string_with_runner
     #[test]
     fn test_get_date_string_mediainfo_priority() {
@@ -1022,6 +1316,7 @@ mod tests {
         )];
         responses.push(mock_exiftool(&path_str, true, &[]));
         responses.push(mock_graphicsmagick(&path_str, true, &[]));
+        responses.push(mock_ffprobe(&path_str, false, ""));
         let runner = MockRunner::new(responses);
         let result = get_date_string_with_runner(&test_file, &runner);
         assert!(result.is_some());
@@ -1135,6 +1430,7 @@ mod tests {
             ),
             mock_exiftool_output(&first_path, true, "not-a-date"),
             mock_graphicsmagick(&first_path, true, &[("EXIF:DateTime", "also-not-a-date")]),
+            mock_ffprobe(&first_path, false, ""),
             mock_resp(
                 "mediainfo",
                 &["-f", &second_path],
@@ -1307,6 +1603,7 @@ mod tests {
             mock_missing("mediainfo", &["-f", &p]),
             mock_missing_exiftool(&p),
             mock_missing_graphicsmagick(&p),
+            mock_missing_ffprobe(&p),
         ]);
         let result = get_date_string_with_runner(&file, &runner).unwrap();
         assert!(Regex::new(r"^\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}$")
