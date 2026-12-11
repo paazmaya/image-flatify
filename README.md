@@ -28,7 +28,8 @@ flowchart TD
     ParseArgs --> CheckDeps{Check external dependencies}
     CheckDeps -->|mediainfo| CheckDeps
     CheckDeps -->|exiftool| CheckDeps
-    CheckDeps -->|graphicsmagick| LoopDirs
+    CheckDeps -->|graphicsmagick| CheckDeps
+    CheckDeps -->|ffprobe| LoopDirs
 
     LoopDirs[For each input directory] --> Flatify[Call flatify src/flatify.rs]
 
@@ -53,7 +54,9 @@ flowchart TD
     TryExif -->|Success| FormatDate
     TryExif -->|Fail| TryGM{Try graphicsmagick}
     TryGM -->|Success| FormatDate
-    TryGM -->|Fail| UseMtime[Use file metadata timestamp]
+    TryGM -->|Fail| TryFfprobe{Try ffprobe}
+    TryFfprobe -->|Success| FormatDate
+    TryFfprobe -->|Fail| UseMtime[Use file metadata timestamp]
     UseMtime --> FormatDate
 
     FormatDate --> BuildName[Build target filename: prefix + date + ext]
@@ -89,14 +92,16 @@ See also [`image-foldarizer`](https://github.com/paazmaya/image-foldarizer) for 
 ### External Tools
 
 Make sure to have [MediaInfo](https://mediaarea.net/en/MediaInfo), [ExifTool](https://exiftool.org/),
-and [GraphicsMagick](https://www.graphicsmagick.org/) available in your `PATH` environment variable.
+[GraphicsMagick](https://www.graphicsmagick.org/), and [ffprobe](https://ffmpeg.org/ffprobe.html)
+(shipped with [ffmpeg](https://ffmpeg.org/)) available in your `PATH` environment variable.
 
 The date of each media file is determined by trying these tools in order:
 
 1. **MediaInfo** — fastest, works with many media formats
 2. **ExifTool** — broad EXIF support across image and video types
 3. **GraphicsMagick** — fallback for image files
-4. **Filesystem metadata** — creation time, then modification time
+4. **ffprobe** — reads format and stream metadata from video and audio containers; ships with ffmpeg
+5. **Filesystem metadata** — creation time, then modification time
 
 Within each external tool, several ordered metadata keys are checked, including
 both created and non-created dates. The first valid value is used, while the
@@ -110,19 +115,20 @@ Moving photos/album/DCIM_01.JPG --> 2026-09-24-13-45-06.JPG [exiftool: CreateDat
 The versions supported (tested via automation) are
 [GraphicsMagick `1.3.42`](https://www.graphicsmagick.org/NEWS.html),
 [MediaInfo `24.01`](https://mediaarea.net/MediaInfo/ChangeLog),
-and [ExifTool `12`](https://exiftool.org/history.html).
+[ExifTool `12`](https://exiftool.org/history.html),
+and [ffprobe `7`](https://ffmpeg.org/ffprobe.html) (via ffmpeg).
 Other versions should work...
 
 They can be installed for example for macOS via [Brew](https://brew.sh):
 
 ```sh
-brew install graphicsmagick mediainfo exiftool
+brew install graphicsmagick mediainfo exiftool ffmpeg
 ```
 
 In Ubuntu Linux it can be done with command:
 
 ```sh
-sudo apt-get install graphicsmagick mediainfo libimage-exiftool-perl
+sudo apt-get install graphicsmagick mediainfo libimage-exiftool-perl ffmpeg
 ```
 
 In Windows, the applications can be installed via package managers such as `winget`:
@@ -130,6 +136,7 @@ In Windows, the applications can be installed via package managers such as `wing
 ```powershell
 winget install MediaArea.MediaInfo
 winget install OliverBetz.ExifTool
+winget install Gyan.FFmpeg
 ```
 
 ### Install CLI binary
@@ -296,7 +303,7 @@ never renamed, moved, decoded, or transcoded.
 It measures these probes:
 
 - `mediainfo`, `exiftool`, and `graphicsmagick` independently
-- `image-flatify`, using the normal MediaInfo → ExifTool → GraphicsMagick →
+- `image-flatify`, using the normal MediaInfo → ExifTool → GraphicsMagick → ffprobe →
   filesystem fallback chain
 - `filesystem`, reading file creation/modification metadata directly
 - `ffprobe`, reading format and stream metadata as JSON
