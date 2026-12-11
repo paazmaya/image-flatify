@@ -47,7 +47,8 @@ impl fmt::Display for DateSource {
 }
 
 impl DateSource {
-    fn new(tool: &str, key: &str) -> Self {
+    #[must_use]
+    pub fn new(tool: &str, key: &str) -> Self {
         Self {
             tool: tool.to_string(),
             key: key.to_string(),
@@ -83,7 +84,7 @@ fn format_date_dashed(raw: &str) -> String {
 }
 
 /// Extract date using MediaInfo CLI.
-fn get_date_result_mediainfo<P: AsRef<Path>>(
+pub fn get_date_result_mediainfo<P: AsRef<Path>>(
     filepath: P,
     runner: &dyn CommandRunner,
 ) -> Option<DateResult> {
@@ -138,7 +139,7 @@ fn get_date_result_mediainfo<P: AsRef<Path>>(
 }
 
 /// Extract date using ExifTool CLI.
-fn get_date_result_exiftool<P: AsRef<Path>>(
+pub fn get_date_result_exiftool<P: AsRef<Path>>(
     filepath: P,
     runner: &dyn CommandRunner,
 ) -> Option<DateResult> {
@@ -155,7 +156,7 @@ fn get_date_result_exiftool<P: AsRef<Path>>(
 }
 
 /// Extract date using GraphicsMagick CLI.
-fn get_date_result_graphicsmagick<P: AsRef<Path>>(
+pub fn get_date_result_graphicsmagick<P: AsRef<Path>>(
     filepath: P,
     runner: &dyn CommandRunner,
 ) -> Option<DateResult> {
@@ -290,6 +291,17 @@ pub fn get_date_result<P: AsRef<Path>>(filepath: P) -> Option<DateResult> {
     get_date_result_with_runner(filepath, &RealCommandRunner)
 }
 
+/// Convert an extracted date to the filename-safe representation used by image-flatify.
+#[must_use]
+pub fn normalize_extracted_date(raw: &str) -> String {
+    format_date_dashed(raw)
+}
+
+/// Validate and preserve a date value while removing a supported trailing time zone.
+pub fn parse_extracted_date(value: &str) -> Option<String> {
+    clean_date_value(value)
+}
+
 pub fn get_date_string_with_runner<P: AsRef<Path>>(
     filepath: P,
     runner: &dyn CommandRunner,
@@ -327,7 +339,12 @@ pub fn get_date_result_with_runner<P: AsRef<Path>>(
     }
 
     // 4. File metadata fallback (creation / modification time)
-    let metadata = fs::metadata(path).ok()?;
+    get_date_result_filesystem(path)
+}
+
+/// Extract the best available date from filesystem metadata.
+pub fn get_date_result_filesystem<P: AsRef<Path>>(filepath: P) -> Option<DateResult> {
+    let metadata = fs::metadata(filepath).ok()?;
     let created = metadata.created();
     let modified = metadata.modified();
     let (system_time, key) = resolve_file_time_with_source(created, modified, SystemTime::now());

@@ -1,6 +1,7 @@
 //! image-flatify
 //! Take a directory, search images recursively and rename as single flat directory with date based filenames.
 
+pub mod benchmark;
 pub mod cleaner;
 pub mod date;
 pub mod finder;
@@ -10,8 +11,10 @@ pub mod naming;
 
 pub use cleaner::{clean_directories, clean_directory};
 pub use date::{
-    get_date_result, get_date_string, get_date_string_exiftool, get_date_string_graphicsmagick,
-    get_date_string_mediainfo, DateResult, DateSource,
+    get_date_result, get_date_result_exiftool, get_date_result_filesystem,
+    get_date_result_graphicsmagick, get_date_result_mediainfo, get_date_string,
+    get_date_string_exiftool, get_date_string_graphicsmagick, get_date_string_mediainfo,
+    normalize_extracted_date, parse_extracted_date, DateResult, DateSource,
 };
 pub use finder::get_images;
 pub use flatify::flatify;

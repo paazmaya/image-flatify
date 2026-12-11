@@ -287,6 +287,61 @@ The proposed output path is `photos/trip-2026-09-24-13-45-06.jpg`.
 The verbose line also ends with the selected source, such as
 `[exiftool: DateTimeOriginal]`.
 
+## Benchmarking date extraction
+
+`image-flatify-bench` is installed alongside `image-flatify` and benchmarks only
+the date-extraction part of the workflow. It is read-only: benchmark inputs are
+never renamed, moved, decoded, or transcoded.
+
+It measures these probes:
+
+- `mediainfo`, `exiftool`, and `graphicsmagick` independently
+- `image-flatify`, using the normal MediaInfo → ExifTool → GraphicsMagick →
+  filesystem fallback chain
+- `filesystem`, reading file creation/modification metadata directly
+- `ffprobe`, reading format and stream metadata as JSON
+- `ffmpeg`, reading metadata through the FFmetadata format
+
+Run it against any mixture of supported media files and recursively searched
+directories:
+
+```sh
+image-flatify-bench photos holiday-video.mov --output benchmark-results
+```
+
+By default, every available probe gets one unreported warm-up round and five
+measured rounds. Probe order is rotated across files and rounds to reduce
+systematic cache and scheduling bias. Select a subset or change the repetition
+counts when diagnosing a specific tool:
+
+```sh
+image-flatify-bench photos \
+  --probes mediainfo,exiftool,ffprobe \
+  --warmups 2 \
+  --rounds 10
+```
+
+Unavailable external tools and tools that produce no usable date are recorded
+without aborting the benchmark. Use `--fail-on-probe-error` when unavailable or
+failed probes should cause a nonzero exit status.
+
+The output directory contains:
+
+| File                      | Contents                                                                                       |
+| ------------------------- | ---------------------------------------------------------------------------------------------- |
+| `benchmark-raw.csv`       | One row per file, probe, and measured round, including elapsed nanoseconds and the full result |
+| `benchmark-aggregate.csv` | Per-file and corpus-wide probe counts, min/median/p95/max latency, dates, and source keys      |
+| `benchmark-agreement.csv` | Pairwise tool agreement for each file; `not-comparable` excludes missing/error results         |
+
+The aggregate and agreement reports intentionally do not designate a correct
+date. An exact normalized date match is reported as `match`; different values
+are `mismatch`, and absent/unusable results are `not-comparable`. The report can
+therefore expose differences, but interpretation still requires knowledge of the
+source media and metadata.
+
+Only the selected external probes need to be installed. Run
+`image-flatify-bench --help` for all options.
+
 ## Contributing
 
 First thing to do is to file [an issue](https://github.com/paazmaya/image-flatify/issues).
