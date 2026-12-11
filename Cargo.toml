@@ -1,6 +1,6 @@
 [package]
 name = "image-flatify"
-version = "6.3.0"
+version = "6.4.0"
 edition = "2021"
 rust-version = "1.92"
 authors = ["Juga Paazmaya <paazmaya@yahoo.com>"]

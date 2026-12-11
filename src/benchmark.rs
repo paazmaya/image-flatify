@@ -2,8 +2,8 @@
 
 use crate::date::{
     get_date_result_exiftool, get_date_result_filesystem, get_date_result_graphicsmagick,
-    get_date_result_mediainfo, get_date_result_with_runner, normalize_extracted_date,
-    parse_ffprobe_date, CommandRunner, DateResult, RealCommandRunner,
+    get_date_result_mediainfo, normalize_extracted_date, parse_ffprobe_date, CommandRunner,
+    DateResult, RealCommandRunner,
 };
 use crate::{get_images, is_media};
 use clap::ValueEnum;
@@ -22,17 +22,15 @@ pub enum BenchmarkProbe {
     Exiftool,
     Graphicsmagick,
     Filesystem,
-    ImageFlatify,
     Ffprobe,
 }
 
 impl BenchmarkProbe {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::Mediainfo,
         Self::Exiftool,
         Self::Graphicsmagick,
         Self::Filesystem,
-        Self::ImageFlatify,
         Self::Ffprobe,
     ];
 
@@ -43,7 +41,6 @@ impl BenchmarkProbe {
             Self::Exiftool => "exiftool",
             Self::Graphicsmagick => "graphicsmagick",
             Self::Filesystem => "filesystem",
-            Self::ImageFlatify => "image-flatify",
             Self::Ffprobe => "ffprobe",
         }
     }
@@ -54,7 +51,7 @@ impl BenchmarkProbe {
             Self::Exiftool => Some("exiftool"),
             Self::Graphicsmagick => Some("gm"),
             Self::Ffprobe => Some("ffprobe"),
-            Self::Filesystem | Self::ImageFlatify => None,
+            Self::Filesystem => None,
         }
     }
 
@@ -64,7 +61,7 @@ impl BenchmarkProbe {
             Self::Exiftool => &["-ver"],
             Self::Graphicsmagick => &["version"],
             Self::Ffprobe => &["-version"],
-            Self::Filesystem | Self::ImageFlatify => &[],
+            Self::Filesystem => &[],
         }
     }
 }
@@ -467,14 +464,9 @@ fn rotated_probes(probes: &[BenchmarkProbe], offset: usize) -> Vec<BenchmarkProb
 
 fn detect_probe(probe: BenchmarkProbe) -> ProbeAvailability {
     let Some(program) = probe.program() else {
-        let version = if probe == BenchmarkProbe::Filesystem {
-            "filesystem metadata".to_string()
-        } else {
-            format!("image-flatify {}", env!("CARGO_PKG_VERSION"))
-        };
         return ProbeAvailability {
             available: true,
-            version,
+            version: "filesystem metadata".to_string(),
             error: String::new(),
         };
     };
@@ -529,12 +521,6 @@ fn run_probe(probe: BenchmarkProbe, file: &Path, verbose: bool) -> ProbeOutcome 
                 eprintln!("[filesystem] (filesystem metadata — no external command)");
             }
             get_date_result_filesystem(file)
-        }
-        BenchmarkProbe::ImageFlatify => {
-            if verbose {
-                eprintln!("[image-flatify] (image-flatify pipeline — no external command)");
-            }
-            get_date_result_with_runner(file, &runner)
         }
         BenchmarkProbe::Ffprobe => return run_ffprobe(file, &runner),
     };
@@ -1095,20 +1081,13 @@ mod tests {
             (BenchmarkProbe::Exiftool, "exiftool"),
             (BenchmarkProbe::Graphicsmagick, "graphicsmagick"),
             (BenchmarkProbe::Filesystem, "filesystem"),
-            (BenchmarkProbe::ImageFlatify, "image-flatify"),
             (BenchmarkProbe::Ffprobe, "ffprobe"),
         ];
         for (probe, name) in expected {
             assert_eq!(probe.as_str(), name);
             assert_eq!(probe.to_string(), name);
-            assert_eq!(
-                probe.program().is_none(),
-                name == "filesystem" || name == "image-flatify"
-            );
-            assert_eq!(
-                probe.version_args().is_empty(),
-                name == "filesystem" || name == "image-flatify"
-            );
+            assert_eq!(probe.program().is_none(), name == "filesystem");
+            assert_eq!(probe.version_args().is_empty(), name == "filesystem");
         }
 
         assert_eq!(ProbeStatus::Success.as_str(), "success");
@@ -1165,17 +1144,17 @@ mod tests {
             output_dir: output.path().join("reports"),
             warmups: 1,
             rounds: 2,
-            probes: vec![BenchmarkProbe::Filesystem, BenchmarkProbe::ImageFlatify],
+            probes: vec![BenchmarkProbe::Filesystem],
             fail_on_probe_error: false,
             verbose: false,
         };
         let summary = run_benchmark(&options).unwrap();
         assert_eq!(summary.corpus_size, 1);
         assert_eq!(summary.rounds, 2);
-        assert_eq!(summary.successful_results, 4);
+        assert_eq!(summary.successful_results, 2);
         assert_eq!(summary.no_date_results, 0);
         assert!(summary.failed_results == 0);
-        assert_eq!(summary.available_probes.len(), 2);
+        assert_eq!(summary.available_probes.len(), 1);
         assert!(summary.unavailable_probes.is_empty());
         assert!(summary.raw_csv.exists());
         assert!(summary.aggregate_csv.exists());
@@ -1269,8 +1248,12 @@ mod tests {
                 30,
             ),
             measurement(
-                BenchmarkProbe::ImageFlatify,
-                ProbeOutcome::success(result("2024-01-01-00-00-00", "exiftool", "CreateDate")),
+                BenchmarkProbe::Graphicsmagick,
+                ProbeOutcome::success(result(
+                    "2024-01-01-00-00-00",
+                    "graphicsmagick",
+                    "EXIF:DateTime",
+                )),
                 1,
                 20,
             ),
@@ -1311,7 +1294,7 @@ mod tests {
 
         let probes = vec![
             BenchmarkProbe::Filesystem,
-            BenchmarkProbe::ImageFlatify,
+            BenchmarkProbe::Graphicsmagick,
             BenchmarkProbe::Mediainfo,
         ];
         assert_eq!(
@@ -1346,15 +1329,15 @@ mod tests {
             AggregateRow {
                 scope: "file",
                 file: PathBuf::from("one.jpg"),
-                probe: BenchmarkProbe::ImageFlatify,
+                probe: BenchmarkProbe::Graphicsmagick,
                 dates: BTreeSet::from(["2024-01-02-00-00-00".to_string()]),
-                ..aggregate_row(BenchmarkProbe::ImageFlatify)
+                ..aggregate_row(BenchmarkProbe::Graphicsmagick)
             },
         ];
         assert_eq!(
             disagreement_file_count(
                 &mismatch_rows,
-                &[BenchmarkProbe::Filesystem, BenchmarkProbe::ImageFlatify]
+                &[BenchmarkProbe::Filesystem, BenchmarkProbe::Graphicsmagick]
             ),
             1
         );
@@ -1362,7 +1345,7 @@ mod tests {
         write_agreement_csv(
             &mismatch_report,
             &mismatch_rows,
-            &[BenchmarkProbe::Filesystem, BenchmarkProbe::ImageFlatify],
+            &[BenchmarkProbe::Filesystem, BenchmarkProbe::Graphicsmagick],
         )
         .unwrap();
         assert!(fs::read_to_string(&mismatch_report)
@@ -1375,7 +1358,7 @@ mod tests {
         write_agreement_csv(
             &matching_report,
             &matching_rows,
-            &[BenchmarkProbe::Filesystem, BenchmarkProbe::ImageFlatify],
+            &[BenchmarkProbe::Filesystem, BenchmarkProbe::Graphicsmagick],
         )
         .unwrap();
         assert!(fs::read_to_string(matching_report)
@@ -1494,7 +1477,7 @@ mod tests {
     fn detects_every_probe_and_bounds_messages() {
         for probe in BenchmarkProbe::ALL {
             let availability = detect_probe(probe);
-            if probe == BenchmarkProbe::Filesystem || probe == BenchmarkProbe::ImageFlatify {
+            if probe == BenchmarkProbe::Filesystem {
                 assert!(availability.available);
                 assert!(!availability.version.is_empty());
             } else {

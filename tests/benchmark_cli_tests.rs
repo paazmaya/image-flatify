@@ -89,3 +89,13 @@ fn benchmark_prints_unavailable_probes() {
         .success()
         .stdout(predicate::str::contains("Unavailable probes: mediainfo"));
 }
+
+#[test]
+fn benchmark_rejects_image_flatify_probe() {
+    let mut command = Command::cargo_bin("image-flatify-bench").unwrap();
+    command
+        .args(["tests/fixtures", "--probes", "image-flatify"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("invalid value"));
+}

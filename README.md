@@ -108,6 +108,9 @@ both created and non-created dates. The first valid value is used, while the
 original tool priority above is preserved.
 ffprobe can only use dates it exposes in format or stream tags; recognizing a
 file format does not guarantee that its embedded EXIF dates are exposed.
+As fallbacks, ffprobe also checks `DATE_RECORDED`, `DATE_ENCODED`, and
+`DATE_RELEASED` in that order. Encoding and release dates may differ from
+the recording date; year-only values are not used.
 Verbose output identifies the exact winning tool and key, for example:
 
 ```text
@@ -184,7 +187,7 @@ Options:
   -h, --help                         Print help
   -V, --version                      Print version
 
-Version 6.1.0
+Version 6.4.0
 ```
 
 ### Examples
@@ -298,18 +301,15 @@ The verbose line also ends with the selected source, such as
 
 ## Benchmarking date extraction
 
-`image-flatify-bench` is installed alongside `image-flatify` and benchmarks only
-the date-extraction part of the workflow. It is read-only: benchmark inputs are
-never renamed, moved, decoded, or transcoded.
+`image-flatify-bench` is installed alongside `image-flatify` and benchmarks
+individual date-extraction tools and filesystem metadata. It is read-only:
+benchmark inputs are never renamed, moved, decoded, or transcoded.
 
 It measures these probes:
 
 - `mediainfo`, `exiftool`, and `graphicsmagick` independently
-- `image-flatify`, using the normal MediaInfo → ExifTool → GraphicsMagick → ffprobe →
-  filesystem fallback chain
 - `filesystem`, reading file creation/modification metadata directly
 - `ffprobe`, reading format and stream metadata as JSON
-- `ffmpeg`, reading metadata through the FFmetadata format
 
 Run it against any mixture of supported media files and recursively searched
 directories:

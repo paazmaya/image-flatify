@@ -218,8 +218,7 @@ pub fn get_date_string_ffprobe<P: AsRef<Path>>(
 
 fn strip_subseconds(value: &str) -> String {
     // Strip fractional seconds (e.g. ".000000") that appear before an optional Z or offset.
-    // We only strip if the value contains a 'T', i.e. it is an ISO 8601 datetime.
-    if !value.contains('T') {
+    if !value.contains('T') && !value.contains(' ') {
         return value.to_string();
     }
     if let Some(dot_pos) = value.find('.') {
@@ -277,7 +276,8 @@ fn parse_ffprobe_tags(tags: &serde_json::Value, path: &str) -> Option<DateResult
         }
     }
 
-    tags.iter()
+    if let Some(result) = tags
+        .iter()
         .filter(|(key, _)| {
             let key = key.to_ascii_lowercase();
             key == "creationdate"
@@ -286,6 +286,20 @@ fn parse_ffprobe_tags(tags: &serde_json::Value, path: &str) -> Option<DateResult
                 || key.contains("quicktime") && (key.contains("creation") || key.contains("date"))
         })
         .find_map(|(key, value)| date_for(key, value))
+    {
+        return Some(result);
+    }
+
+    for wanted in ["date_recorded", "date_encoded", "date_released"] {
+        if let Some(result) = tags
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(wanted))
+            .find_map(|(key, value)| date_for(key, value))
+        {
+            return Some(result);
+        }
+    }
+    None
 }
 
 fn exiftool_args(path: &Path) -> Vec<OsString> {
@@ -1128,6 +1142,41 @@ mod tests {
             result.source,
             DateSource::new("ffprobe", "streams[1].tags.DATE")
         );
+    }
+
+    #[test]
+    fn test_ffprobe_matroska_date_tags_and_priority() {
+        let json = r#"{"format":{"tags":{"DATE_RELEASED":"2024-01-01","DATE_ENCODED":"2023-07-05 10:00:00","DATE_RECORDED":"2023-07-04 15:30:00.123"}}}"#;
+        let result = parse_ffprobe_date(json).unwrap();
+        assert_eq!(result.date, "2023-07-04 15:30:00");
+        assert_eq!(
+            result.source,
+            DateSource::new("ffprobe", "format.tags.DATE_RECORDED")
+        );
+
+        let json =
+            r#"{"format":{"tags":{"creation_time":"2022-01-01","DATE_RECORDED":"2023-07-04"}}}"#;
+        assert_eq!(
+            parse_ffprobe_date(json).unwrap().source.key,
+            "format.tags.creation_time"
+        );
+    }
+
+    #[test]
+    fn test_ffprobe_matroska_date_tag_fallbacks() {
+        let json = r#"{"streams":[{},{"tags":{"DATE_RECORDED":"invalid","date_encoded":"2023-07-05 10:00:00","DATE_RELEASED":"2024-01-01"}}]}"#;
+        let result = parse_ffprobe_date(json).unwrap();
+        assert_eq!(result.date, "2023-07-05 10:00:00");
+        assert_eq!(
+            result.source,
+            DateSource::new("ffprobe", "streams[1].tags.date_encoded")
+        );
+
+        let json = r#"{"format":{"tags":{"DATE_ENCODED":"invalid","DATE_RELEASED":"2024-01-01"}}}"#;
+        let result = parse_ffprobe_date(json).unwrap();
+        assert_eq!(result.date, "2024-01-01");
+        assert_eq!(result.source.key, "format.tags.DATE_RELEASED");
+        assert!(parse_ffprobe_date(r#"{"format":{"tags":{"DATE_RELEASED":"2024"}}}"#).is_none());
     }
 
     #[test]
