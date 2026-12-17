@@ -942,6 +942,8 @@ mod tests {
     use std::io;
     #[cfg(unix)]
     use std::os::unix::process::ExitStatusExt;
+    #[cfg(unix)]
+    use std::process::ExitStatus;
 
     use tempfile::tempdir;
 
@@ -1123,6 +1125,17 @@ mod tests {
         let missing = ObservedRunner::new("test", false);
         assert!(missing.run("definitely-not-a-real-command", &[]).is_err());
         assert_eq!(missing.outcome_for_no_result().status, ProbeStatus::Error);
+    }
+
+    #[test]
+    fn verbose_probe_paths_report_commands_and_filesystem_fallback() {
+        let runner = ObservedRunner::new("filesystem", true);
+        let _ = runner.run("/definitely/missing/image-flatify-probe", &[]);
+        let file = std::env::current_exe().unwrap();
+        assert!(matches!(
+            run_probe(BenchmarkProbe::Filesystem, &file, true).status,
+            ProbeStatus::Success | ProbeStatus::NoDate
+        ));
     }
 
     #[test]

@@ -1745,3 +1745,14 @@ mod tests {
         assert_eq!(source_current, "current time");
     }
 }
+#[test]
+fn public_extracted_date_helpers_preserve_valid_values() {
+    assert_eq!(
+        normalize_extracted_date("2025:07:14 12:00:00"),
+        "2025-07-14-12-00-00"
+    );
+    assert_eq!(
+        parse_extracted_date(" 2025:07:14 12:00:00+02:00 "),
+        Some("2025:07:14 12:00:00".to_string())
+    );
+}

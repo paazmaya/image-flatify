@@ -67,7 +67,7 @@ fn collect_touched_directories(source_dir: &Path, root: &Path) -> Vec<PathBuf> {
 
 /// Move a single file to its computed target path.
 ///
-/// Returns whether a move was attempted (i.e. a target path could be computed).
+/// Returns whether the file moved, or would move during a dry run.
 fn process_file(filepath: &Path, dest_dir: &Path, root: &Path, options: &FlatifyOptions) -> bool {
     let target = match get_target_path_with_date_source(dest_dir, filepath, options) {
         Some(target) => target,
@@ -91,6 +91,7 @@ fn process_file(filepath: &Path, dest_dir: &Path, root: &Path, options: &Flatify
             let from = filepath.display();
             let to = target_path.display();
             eprintln!("Failed to move {from} to {to}: {e}");
+            return false;
         }
     }
 
@@ -189,7 +190,7 @@ mod tests {
             ..Default::default()
         };
 
-        assert!(process_file(&src, &dest, tmp.path(), &options));
+        assert!(!process_file(&src, &dest, tmp.path(), &options));
         assert!(src.exists());
     }
 }
