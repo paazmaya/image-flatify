@@ -85,7 +85,7 @@ jobs:
 
       - name: SonarCloud scan
         if: ${{ !cancelled() && steps.coverage_report.outcome == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
-        uses: chainguard-actions/SonarSource-sonarqube-scan-action@43df256a783c68d883d9e02746cded2bd1e1258b # v8.4.1
+        uses: chainguard-actions/SonarSource-sonarqube-scan-action@35a2afdd66964a9c298fe1c85ebf9736071d4013 # v8.5.1
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
 
