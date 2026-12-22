@@ -3,7 +3,7 @@
 This changelog covers the version history and possible upcoming changes.
 It follows the guidance from https://keepachangelog.com/en/1.0.0/.
 
-## `v6.4.0` (unreleased)
+## `v6.4.0` (2026-12-11)
 
 - Expand supported file suffixes to include AVIF and camera RAW images, additional video formats, and audio formats such as FLAC, M4A, and Opus
 - Add [ffprobe](https://ffmpeg.org/ffprobe.html) (shipped with ffmpeg) as the 4th date-extraction tool, inserted before the filesystem fallback; it checks format tags and then stream tags for creation and date metadata
