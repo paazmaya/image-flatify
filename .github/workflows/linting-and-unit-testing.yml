@@ -42,7 +42,7 @@ jobs:
 
       - name: Set up Rust toolchain
         id: rust
-        uses: chainguard-actions/dtolnay-rust-toolchain@7b7b95556805186e9eb5b44efdafea3a47dbaa56 # v1
+        uses: chainguard-actions/dtolnay-rust-toolchain@eb98a0cc7a5b0cf8cdc90bab3d7694d93b58a6da # v1
         with:
           toolchain: stable
           components: rustfmt, clippy
